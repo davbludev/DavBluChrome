@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DavBluChrome</title>
+  <link rel="stylesheet" href="./popup.css">
+  <script type="module" src="./popup.js"></script>
+</head>
+<body>
+  <header>
+    <svg class="logo" viewBox="0 0 36 36" aria-hidden="true">
+      <defs><linearGradient id="ink" x2=".65" y2="1">
+        <stop stop-color="#67e8f9"/><stop offset=".48" stop-color="#38bdf8"/><stop offset="1" stop-color="#a78bfa"/>
+      </linearGradient></defs>
+      <rect x=".5" y=".5" width="35" height="35" rx="10" fill="#0f172a" stroke="#33425d"/>
+      <path fill="url(#ink)" d="M8 6 30 18 20 20 25 28 20 31 15 22 10 28Z"/>
+    </svg>
+    <h1>DavBlu<span>Chrome</span></h1>
+    <span id="browser">…</span>
+    <div id="connection" role="status"><i class="dot"></i><span id="status">Checking</span></div>
+  </header>
+  <main>
+    <button id="pause" type="button" disabled>
+      <i aria-hidden="true"></i><span id="pauseLabel">STOP AGENT</span>
+    </button>
+    <p id="notice" role="status" hidden></p>
+    <section class="controls" aria-label="Display options">
+      <label>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 3 17 9-8 1 4 7-3 1-4-7-5 5Z"/></svg>
+        Show Virtual Cursor<input type="checkbox" role="switch" id="visible" disabled>
+      </label>
+      <label>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M8 15h8"/></svg>
+        Show Floating HUD<input type="checkbox" role="switch" id="showHud" disabled>
+      </label>
+    </section>
+    <section>
+      <h2>Controlled Tabs <span id="count">0</span></h2>
+      <ul id="tabs"><li class="empty">No tabs attached</li></ul>
+    </section>
+    <section>
+      <h2>Recent Activity</h2>
+      <ul id="activity"><li class="empty">No activity yet</li></ul>
+    </section>
+    <details id="settings">
+      <summary>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h5m5 0h8M3 17h10m5 0h3"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+        Settings
+        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <form id="bridge">
+        <label>Bridge Port<input id="port" type="number" min="1024" max="65535" value="19222" required disabled></label>
+        <label>Optional Token<input id="token" type="password" autocomplete="off" placeholder="None" disabled></label>
+        <button id="save" type="submit" disabled>Save &amp; Reconnect</button>
+        <button id="start" type="button">Start Server</button>
+      </form>
+      <p id="native"></p>
+      <p id="lastError" hidden></p>
+    </details>
+  </main>
+</body>
+</html>

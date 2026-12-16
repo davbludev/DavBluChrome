@@ -1,0 +1,26 @@
+{
+  "name": "davblu-chrome",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP server, local bridge hub, and Chrome/Brave MV3 extension with live virtual cursor and full browser automation including file uploads and downloads.",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "dev:extension": "pnpm --filter @davblu/chrome-extension dev",
+    "hub": "node packages/mcp-server/dist/cli.js serve",
+    "serve": "node packages/mcp-server/dist/cli.js serve",
+    "mcp": "node packages/mcp-server/dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.33",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.5",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
