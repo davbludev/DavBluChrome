@@ -13,7 +13,7 @@ import type { BrowserDispatcher } from './dispatcher.js';
 import { registerAllTools } from './tools/index.js';
 
 export const SERVER_NAME = 'davblu-chrome';
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.1.1';
 export const MCP_PATH = '/mcp';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;

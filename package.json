@@ -1,6 +1,6 @@
 {
   "name": "davblu-chrome",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "MCP server, local bridge hub, and Chrome/Brave MV3 extension with live virtual cursor and full browser automation including file uploads and downloads.",
   "type": "module",

@@ -178,6 +178,11 @@ export function showCursor(tabId: number, message: ContentMessage): void {
   void cdp.sendToContent(tabId, message);
 }
 
+/** A freshly loaded page starts with default HUD settings. */
+function syncCursorState(tabId: number): void {
+  cdp.notifyContent(tabId, { type: 'CURSOR_STATUS', paused: state.paused, settings: state.cursorSettings });
+}
+
 async function isActiveTab(tabId: number): Promise<boolean> {
   return (await chrome.tabs.get(tabId)).active;
 }
@@ -190,8 +195,7 @@ export async function moveCursor(
 ): Promise<void> {
   const from = cursorPosition(tabId);
   const durationMs = Math.round(glideDuration(from, to));
-  // A freshly loaded page starts with default HUD settings.
-  cdp.notifyContent(tabId, { type: 'CURSOR_STATUS', paused: state.paused, settings: state.cursorSettings });
+  syncCursorState(tabId);
   showCursor(tabId, {
     type: 'CURSOR_MOVE',
     fromX: from.x,
@@ -538,6 +542,7 @@ async function typeFocused(
   target?: ResolvedTarget,
 ): Promise<{ masked: boolean; dialog?: DialogInfo }> {
   const masked = target?.isPassword === true || (await isPasswordFocused(tabId, target?.frame));
+  if (!target) syncCursorState(tabId); // Otherwise moveCursor() already did.
   showTyping(tabId, params.text, masked, agent, target?.rect);
 
   let dialog: DialogInfo | undefined;
@@ -598,7 +603,12 @@ export function handlePressKey(params: Params<'press_key'>, agent: AgentIdentity
     const combo = parseCombo(params.key);
     const modifiers = [...new Set([...combo.modifiers, ...(params.modifiers ?? [])])];
     const label = [...modifiers, combo.key === ' ' ? 'Space' : combo.key].join('+');
-    showCursor(tabId, { type: 'CURSOR_STATUS', actionLabel: `Pressing ${label}`, agent });
+    showCursor(tabId, {
+      type: 'CURSOR_STATUS',
+      actionLabel: `Pressing ${label}`,
+      agent,
+      settings: state.cursorSettings,
+    });
     const repeat = Math.min(200, Math.max(1, Math.round(params.repeat ?? 1)));
     let dialog: DialogInfo | undefined;
     let pressed = 0;
@@ -645,6 +655,7 @@ export function handleScroll(params: Params<'scroll'>, agent: AgentIdentity) {
       at = { x: view.width / 2, y: view.height / 2 };
     }
     const shownDelta = to === 'top' ? -400 : to === 'bottom' ? 400 : deltaY;
+    syncCursorState(tabId);
     showCursor(tabId, { type: 'CURSOR_SCROLL', x: at.x, y: at.y, deltaX, deltaY: shownDelta, agent });
 
     const frame = await cdp.resolveChildFrame(tabId, params.frameId);

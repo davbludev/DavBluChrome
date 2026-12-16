@@ -1,7 +1,9 @@
+import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
 import type { AgentIdentity, CursorSettings, Rect } from '@davblu/chrome-shared';
 
 export const OVERLAY_ID = 'davblu-chrome-overlay-root';
 const SKY = '#38BDF8';
+const IDLE_FADE_MS = 420;
 const CSS_TEXT = `
   :host { all: initial; color-scheme: dark; }
   * { box-sizing: border-box; pointer-events: none; }
@@ -86,13 +88,19 @@ export class VirtualCursorController {
   private readonly hud = div('hud', div('dot'), div('detail', this.title, this.summary), this.button);
   private readonly layer = div('layer', this.effects, this.pointer, this.hud);
   private readonly marks = div('marks');
-  private settings: CursorSettings = { visible: true, showHud: true, animationSpeed: 1 };
+  private settings: CursorSettings = {
+    visible: true, showHud: true, animationSpeed: 1, idleTimeoutMs: DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
+  };
   private agent?: AgentIdentity;
   private paused = false;
   private placed = false;
   private action = '';
   private finishMove?: () => void;
   private pauseRevision = 0;
+  private idleTimer?: number;
+  private fadeAnims: Animation[] = [];
+  /** Identifies the current fade-out: one that was cancelled must never hide anything. */
+  private fadeGen = 0;
 
   constructor() {
     this.host.id = OVERLAY_ID;
@@ -120,6 +128,7 @@ export class VirtualCursorController {
   private async togglePause() {
     const revision = ++this.pauseRevision;
     this.paused = !this.paused;
+    this.restartIdle();
     this.render();
     try {
       const result = await chrome.runtime.sendMessage({ type: 'USER_TOGGLE_PAUSE', paused: this.paused });
@@ -128,6 +137,7 @@ export class VirtualCursorController {
       if (this.pauseRevision !== revision) return;
       this.paused = !this.paused;
       this.action = 'Could not update agent';
+      this.restartIdle();
       this.render();
     }
   }
@@ -146,6 +156,10 @@ export class VirtualCursorController {
   }
 
   status(actionLabel?: string, agent?: AgentIdentity, paused?: boolean, settings?: CursorSettings) {
+    // Pages are told their current state again and again (e.g. after every load). Only real changes
+    // may restart the countdown, or it would never run out on a page that keeps loading things.
+    const changed = (paused !== undefined && paused !== this.paused)
+      || (!!settings && JSON.stringify(settings) !== JSON.stringify(this.settings));
     if (agent) this.agent = agent;
     if (actionLabel !== undefined) this.action = actionLabel;
     if (paused !== undefined) {
@@ -153,7 +167,51 @@ export class VirtualCursorController {
       this.paused = paused;
     }
     if (settings) this.settings = settings;
+    if (agent || changed || this.paused) this.restartIdle();
     this.render();
+  }
+
+  /** Hides cursor and HUD right away. While paused the HUD stays, so the user can still resume. */
+  hide() {
+    this.finishMove?.();
+    this.stopIdle();
+    this.effects.replaceChildren();
+    this.pointer.querySelector('.hint')?.remove();
+    this.placed = false;
+    this.agent = undefined;
+    this.action = '';
+    this.render();
+  }
+
+  /** Stops the countdown and undoes a running fade-out, which restores full opacity at once. */
+  private stopIdle() {
+    window.clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    ++this.fadeGen;
+    for (const animation of this.fadeAnims.splice(0)) animation.cancel();
+  }
+
+  /** Call after any activity. Paused or still moving means not idle: those restart it when they end. */
+  private restartIdle() {
+    this.stopIdle();
+    const timeout = this.settings.idleTimeoutMs ?? DEFAULT_CURSOR_IDLE_TIMEOUT_MS;
+    if (timeout <= 0 || this.paused || this.finishMove || !(this.placed || this.agent)) return;
+    this.idleTimer = window.setTimeout(() => this.fadeOutIdle(), timeout);
+  }
+
+  private fadeOutIdle() {
+    if (this.paused || this.finishMove) return;
+    const targets = [this.pointer, this.hud].filter(el => !el.hidden);
+    if (document.hidden || !targets.length || typeof this.pointer.animate !== 'function'
+      || matchMedia('(prefers-reduced-motion: reduce)').matches) return this.hide();
+    const generation = ++this.fadeGen;
+    this.fadeAnims = targets.map(el => el.animate([{ opacity: 1 }, { opacity: 0 }],
+      { duration: IDLE_FADE_MS, easing: 'ease-out', fill: 'forwards' }));
+    const finish = () => { if (generation === this.fadeGen) this.hide(); };
+    // Rejects when cancelled by new activity.
+    Promise.all(this.fadeAnims.map(animation => animation.finished)).then(finish, () => undefined);
+    // Animations stand still while the browser renders no frames, e.g. in covered windows.
+    this.idleTimer = window.setTimeout(finish, IDLE_FADE_MS + 80);
   }
 
   setTempHidden(hidden: boolean) {
@@ -188,7 +246,7 @@ export class VirtualCursorController {
   private begin(agent: AgentIdentity, label: string, rect?: Rect) {
     this.finishMove?.();
     this.placed = true;
-    this.status(label, agent);
+    this.status(label, agent); // Also restarts the idle countdown.
     this.effects.querySelector('.focus')?.remove();
     this.pointer.querySelector('.hint')?.remove();
     if (!rect || !rect.width || !rect.height) return;
@@ -221,6 +279,7 @@ export class VirtualCursorController {
         cancelAnimationFrame(frame);
         document.removeEventListener('visibilitychange', onVisibility);
         this.finishMove = undefined;
+        this.restartIdle();
         draw(toX, toY);
         resolve();
       };
@@ -233,6 +292,7 @@ export class VirtualCursorController {
         frame = requestAnimationFrame(step);
       };
       this.finishMove = finish;
+      this.stopIdle(); // Not idle while moving, however long that takes.
       const timeout = window.setTimeout(finish, duration + 80);
       document.addEventListener('visibilitychange', onVisibility);
       frame = requestAnimationFrame(step);

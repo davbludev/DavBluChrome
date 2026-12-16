@@ -1,3 +1,4 @@
+import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
 import type {
   AgentIdentity,
   ContentMessage,
@@ -258,6 +259,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
     }
     case 'DETACH_TAB':
       await cdp.detach(message.tabId);
+      cdp.notifyContent(message.tabId, { type: 'CURSOR_HIDE' });
       return { ok: true };
   }
 }
@@ -287,8 +289,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status !== 'complete') return;
   void loadSettings().then(() => {
-    const { visible, showHud } = state.cursorSettings;
-    if (!state.paused && visible && showHud) return;
+    const { visible, showHud, idleTimeoutMs } = state.cursorSettings;
+    if (!state.paused && visible && showHud && idleTimeoutMs === DEFAULT_CURSOR_IDLE_TIMEOUT_MS) return;
     cdp.notifyContent(tabId, { type: 'CURSOR_STATUS', paused: state.paused, settings: state.cursorSettings });
   });
 });

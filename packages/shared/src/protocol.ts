@@ -441,6 +441,7 @@ export type ContentMessage =
       paused?: boolean;
       settings?: CursorSettings;
     }
+  | { type: 'CURSOR_HIDE' }
   | {
       type: 'CURSOR_SET_VISIBILITY_TEMP';
       hidden: boolean;

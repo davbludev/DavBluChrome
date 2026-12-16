@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
   DEFAULT_PORT,
   MAX_CONSOLE_ENTRIES,
   MAX_DOWNLOAD_ENTRIES,
@@ -17,7 +18,13 @@ import type {
 
 export type AutoDialogAction = 'accept' | 'dismiss' | 'none';
 
-const DEFAULT_CURSOR_SETTINGS: CursorSettings = { visible: true, showHud: true, animationSpeed: 1 };
+const MAX_CURSOR_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_CURSOR_SETTINGS: CursorSettings = {
+  visible: true,
+  showHud: true,
+  animationSpeed: 1,
+  idleTimeoutMs: DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
+};
 
 export const state = {
   // Persisted in chrome.storage.local
@@ -90,6 +97,9 @@ export function applyCursorSettings(patch: Partial<CursorSettings> | undefined):
   if (typeof patch.showHud === 'boolean') next.showHud = patch.showHud;
   if (typeof patch.animationSpeed === 'number' && Number.isFinite(patch.animationSpeed)) {
     next.animationSpeed = Math.min(10, Math.max(0.1, patch.animationSpeed));
+  }
+  if (typeof patch.idleTimeoutMs === 'number' && Number.isFinite(patch.idleTimeoutMs)) {
+    next.idleTimeoutMs = Math.round(Math.min(MAX_CURSOR_IDLE_TIMEOUT_MS, Math.max(0, patch.idleTimeoutMs)));
   }
   state.cursorSettings = next;
 }

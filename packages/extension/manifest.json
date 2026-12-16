@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DavBluChrome",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP browser automation bridge with live virtual cursor, background tabs, screenshots, and file uploads/downloads.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzDlVQPhRGA3FxBtVhQb/hfWT8qSqLPdxvD+1i0muk2Qb5vyU2y3YdOoE24ABhG43XahsnSx6W0+c/gisLWtzrNsDSsHgro3XwjD2s0MK7DgbeXwoMpKcozZDrWzLQ6YnWe1vERwBYQ4Dg6n515Ry9VoNO6MckNb1+huolhuFFEe6UEbxqxoHFPrGBA3MiLjr3UHbdrj9w9wVXXo+snihcJvebWU8c749SlS5C+MWnKykvhsWOmAlfHFTSzf0SQcKTDj9Uv9AGzHNt+ElteGT6D+acwP9e7dXl4metWagPKgY3Nn18kC5tjvo2ZvYf3/FWYM0BsRvNJK5NO9CICsjIQIDAQAB",
   "permissions": [

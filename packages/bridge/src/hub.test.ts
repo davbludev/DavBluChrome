@@ -87,7 +87,7 @@ function connectExtension(
           browserId: options.browserId ?? 'browser-1',
           browserName: 'Chrome',
           userAgent: 'test',
-          extensionVersion: '0.1.0',
+          extensionVersion: '0.1.1',
           paused: false,
           token: options.token,
         }),
@@ -177,7 +177,7 @@ describe('WebSocket /extension', () => {
     expect(welcome).toEqual({
       type: 'welcome',
       protocolVersion: PROTOCOL_VERSION,
-      serverVersion: '0.1.0',
+      serverVersion: '0.1.1',
       browserId: 'browser-1',
     });
     expect(hub.getBrowsers()).toMatchObject([{ browserId: 'browser-1', browserName: 'Chrome' }]);
@@ -185,7 +185,7 @@ describe('WebSocket /extension', () => {
     const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
     expect(health).toMatchObject({
       status: 'ok',
-      version: '0.1.0',
+      version: '0.1.1',
       port,
       activeClients: 0,
       browsers: [{ browserId: 'browser-1' }],

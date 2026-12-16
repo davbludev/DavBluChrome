@@ -25,6 +25,9 @@ async function route(msg: ContentMessage, cursor?: VirtualCursorController) {
     case 'CURSOR_STATUS':
       cursor?.status(msg.actionLabel, msg.agent, msg.paused, msg.settings);
       break;
+    case 'CURSOR_HIDE':
+      cursor?.hide();
+      break;
     case 'CURSOR_SET_VISIBILITY_TEMP':
       cursor?.setTempHidden(msg.hidden);
       break;

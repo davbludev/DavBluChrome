@@ -26,7 +26,7 @@ import {
   validateUploadPaths,
 } from './files.js';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.1.1';
 
 /** Leaves room for full-page screenshots and PDFs beyond ws's 100 MiB default. */
 export const MAX_WS_PAYLOAD_BYTES = 256 * 1024 * 1024;

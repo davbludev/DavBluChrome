@@ -1,4 +1,4 @@
-import { DEFAULT_PORT } from '@davblu/chrome-shared';
+import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS, DEFAULT_PORT } from '@davblu/chrome-shared';
 import type { ActionLogEntry, CursorSettings } from '@davblu/chrome-shared';
 
 interface PopupState {
@@ -22,6 +22,7 @@ function get<T extends HTMLElement = HTMLElement>(id: string) {
 const pause = get<HTMLButtonElement>('pause');
 const visible = get<HTMLInputElement>('visible');
 const showHud = get<HTMLInputElement>('showHud');
+const idleTimeout = get<HTMLInputElement>('idleTimeout');
 const bridge = get<HTMLFormElement>('bridge');
 const port = get<HTMLInputElement>('port');
 const token = get<HTMLInputElement>('token');
@@ -121,6 +122,10 @@ function connection(connected: boolean) {
   get('status').textContent = connected ? 'Connected' : 'Offline';
 }
 
+function renderIdleTimeout({ idleTimeoutMs = DEFAULT_CURSOR_IDLE_TIMEOUT_MS }: CursorSettings) {
+  idleTimeout.value = String(idleTimeoutMs / 1000);
+}
+
 function render(next: PopupState) {
   const previous = state;
   state = next;
@@ -133,6 +138,8 @@ function render(next: PopupState) {
     showHud.checked = next.cursorSettings.showHud;
     visible.disabled = showHud.disabled = false;
   }
+  if (document.activeElement !== idleTimeout) renderIdleTimeout(next.cursorSettings);
+  idleTimeout.disabled = false;
   if (!editing && !saving) {
     port.value = String(next.port || DEFAULT_PORT);
     token.value = next.token || '';
@@ -190,15 +197,27 @@ async function updateCursor() {
   if (!state || updating) return;
   updating = true;
   visible.disabled = showHud.disabled = true;
-  const settings = { ...state.cursorSettings, visible: visible.checked, showHud: showHud.checked };
+  const settings = { visible: visible.checked, showHud: showHud.checked };
   const ok = await send({ type: 'UPDATE_CURSOR_SETTINGS', settings });
   updating = false;
-  if (ok) state.cursorSettings = settings;
+  if (ok) state.cursorSettings = { ...state.cursorSettings, ...settings };
   render(state);
   await refresh();
 }
 visible.addEventListener('change', updateCursor);
 showHud.addEventListener('change', updateCursor);
+
+idleTimeout.addEventListener('change', async () => {
+  if (!state) return;
+  const seconds = idleTimeout.valueAsNumber;
+  if (!Number.isFinite(seconds)) return renderIdleTimeout(state.cursorSettings);
+  const settings = { idleTimeoutMs: Math.round(Math.min(300, Math.max(0, seconds)) * 1000) };
+  renderIdleTimeout({ ...state.cursorSettings, ...settings });
+  const ok = await send({ type: 'UPDATE_CURSOR_SETTINGS', settings });
+  if (ok) state.cursorSettings = { ...state.cursorSettings, ...settings };
+  else renderIdleTimeout(state.cursorSettings);
+  await refresh();
+});
 
 settings.addEventListener('toggle', () => {
   if (settings.open) settings.scrollIntoView({ block: 'end' });

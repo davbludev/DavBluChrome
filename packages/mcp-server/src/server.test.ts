@@ -88,7 +88,7 @@ async function connectExtension(port: number): Promise<void> {
           browserId: 'browser-1',
           browserName: 'Brave',
           userAgent: 'test',
-          extensionVersion: '0.1.0',
+          extensionVersion: '0.1.1',
           paused: false,
         }),
       ),
