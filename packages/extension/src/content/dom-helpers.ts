@@ -1,4 +1,4 @@
-import { MAX_DROP_FILE_BYTES } from '@davblu/chrome-shared';
+import { MAX_DROP_FILE_BYTES, stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type { ContentMessage, Rect, SnapshotNode } from '@davblu/chrome-shared';
 import { OVERLAY_ID } from './cursor.js';
 
@@ -274,7 +274,7 @@ export function inspectSnapshot(opts: Options<'DOM_INSPECT_SNAPSHOT'> = {}) {
   }
   if (clipped) lines.push('… [snapshot truncated]');
   return {
-    url: location.href, title: document.title,
+    url: location.href, title: stripTabTitleIndicator(document.title),
     viewport: { width: innerWidth, height: innerHeight, scrollX, scrollY },
     totalRefs: refs.size, treeText: lines.join('\n'), nodes, refRects,
   };

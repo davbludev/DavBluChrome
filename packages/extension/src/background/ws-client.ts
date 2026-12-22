@@ -1,4 +1,4 @@
-import { HEARTBEAT_INTERVAL_MS, NATIVE_HOST_NAME, PROTOCOL_VERSION } from '@davblu/chrome-shared';
+import { HEARTBEAT_INTERVAL_MS, NATIVE_HOST_NAME, PROTOCOL_VERSION, stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type {
   AgentIdentity,
   BrowserBrand,
@@ -212,7 +212,7 @@ export async function describeBrowser() {
     paused: state.paused,
     tabCount: tabs.length,
     activeTabUrl: active?.url,
-    activeTabTitle: active?.title,
+    activeTabTitle: active?.title !== undefined ? stripTabTitleIndicator(active.title) : undefined,
   };
 }
 

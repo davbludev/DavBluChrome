@@ -1,4 +1,4 @@
-import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
+import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS, TAB_TITLE_ACTIVE_PREFIX, TAB_TITLE_PAUSED_PREFIX } from '@davblu/chrome-shared';
 import type { AgentIdentity, CursorSettings } from '@davblu/chrome-shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VirtualCursorController } from './cursor.js';
@@ -48,6 +48,7 @@ class FakeElement {
   readonly classList = {
     add: (name: string) => void this.classes.add(name),
     toggle: (name: string, on: boolean) => void (on ? this.classes.add(name) : this.classes.delete(name)),
+    contains: (name: string) => this.classes.has(name),
   };
 
   set className(value: string) { this.classes = new Set(value.split(' ')); }
@@ -103,13 +104,15 @@ const FADE = 420;
 const AGENT: AgentIdentity = { agentId: 'a1', agentName: 'Tester', color: '#A78BFA' };
 const SETTINGS: CursorSettings = { visible: true, showHud: true, animationSpeed: 1, idleTimeoutMs: IDLE };
 
-let page: { hidden: boolean; documentElement: FakeElement };
+let page: { hidden: boolean; title: string; documentElement: FakeElement };
 let reducedMotion: boolean;
 let rendering: boolean;
 let sendMessage: ReturnType<typeof vi.fn>;
 let cursor: VirtualCursorController;
 
 const find = (selector: string) => page.documentElement.children[0]!.shadow!.querySelector(selector);
+const layer = () => find('.layer')!;
+const edgeGlow = () => find('.edge-glow')!;
 const pointer = () => find('.pointer')!;
 const hud = () => find('.hud')!;
 const hudButton = () => hud().children.at(-1)!;
@@ -133,7 +136,7 @@ beforeEach(() => {
   rendering = true;
   sendMessage = vi.fn(async () => ({ ok: true }));
   page = Object.assign(
-    { hidden: false, documentElement: new FakeElement() },
+    { hidden: false, title: 'Test Page', documentElement: new FakeElement() },
     {
       createElement: () => new FakeElement(),
       createElementNS: () => new FakeElement(),
@@ -398,5 +401,86 @@ describe('hide()', () => {
 
     cursor.status(undefined, undefined, false);
     expectHidden();
+  });
+});
+
+describe('active tab indicators', () => {
+  it('shows neon edge glow and active title prefix while active and cleans up on idle fade-out', async () => {
+    click();
+    expect(edgeGlow().hidden).toBe(false);
+    expect(page.title).toBe(TAB_TITLE_ACTIVE_PREFIX + 'Test Page');
+
+    await wait(IDLE);
+    expect(edgeGlow().fading).toBe(true);
+    expect(edgeGlow().hidden).toBe(false);
+
+    await wait(FADE);
+    expect(edgeGlow().hidden).toBe(true);
+    expect(edgeGlow().fading).toBe(false);
+    expect(page.title).toBe('Test Page');
+  });
+
+  it('toggles busy class, holds idle countdown while busy, and restarts it once idle', async () => {
+    cursor.status('Inspecting page', AGENT, false, undefined, true);
+    expect(layer().classList.contains('busy')).toBe(true);
+    expect(edgeGlow().hidden).toBe(false);
+    expect(page.title).toBe(TAB_TITLE_ACTIVE_PREFIX + 'Test Page');
+
+    await wait(IDLE * 3);
+    expect(edgeGlow().hidden).toBe(false);
+    expect(hud().hidden).toBe(false);
+    expect(page.title).toBe(TAB_TITLE_ACTIVE_PREFIX + 'Test Page');
+
+    cursor.status('Inspecting page', AGENT, false, undefined, false);
+    expect(layer().classList.contains('busy')).toBe(false);
+    await wait(IDLE - 1);
+    expect(edgeGlow().hidden).toBe(false);
+    await wait(1 + FADE);
+    expect(edgeGlow().hidden).toBe(true);
+    expect(page.title).toBe('Test Page');
+  });
+
+  it('switches active tab to paused prefix and keeps untouched tabs clean on pause', () => {
+    cursor.status(undefined, undefined, true);
+    expect(edgeGlow().hidden).toBe(true);
+    expect(page.title).toBe('Test Page');
+    expect(hud().hidden).toBe(false);
+
+    click();
+    expect(edgeGlow().hidden).toBe(false);
+    expect(layer().classList.contains('paused')).toBe(true);
+    expect(page.title).toBe(TAB_TITLE_PAUSED_PREFIX + 'Test Page');
+  });
+
+  it('respects showEdgeGlow and showTabTitle toggles independently', () => {
+    click();
+    cursor.status(undefined, undefined, undefined, { ...SETTINGS, showEdgeGlow: false, showTabTitle: true });
+    expect(edgeGlow().hidden).toBe(true);
+    expect(page.title).toBe(TAB_TITLE_ACTIVE_PREFIX + 'Test Page');
+
+    cursor.status(undefined, undefined, undefined, { ...SETTINGS, showEdgeGlow: true, showTabTitle: false });
+    expect(edgeGlow().hidden).toBe(false);
+    expect(page.title).toBe('Test Page');
+  });
+
+  it('keeps edge glow inside layer so temp hiding hides both without overwriting layer.hidden', () => {
+    click();
+    expect(layer().children[0]).toBe(edgeGlow());
+    cursor.setTempHidden(true);
+    expect(layer().hidden).toBe(true);
+    cursor.status('Still running', AGENT, false, undefined, true);
+    expect(layer().hidden).toBe(true);
+    cursor.setTempHidden(false);
+    expect(layer().hidden).toBe(false);
+    expect(edgeGlow().hidden).toBe(false);
+  });
+
+  it('resets busy flag on hide()', async () => {
+    cursor.status('Reading page', AGENT, false, undefined, true);
+    expect(layer().classList.contains('busy')).toBe(true);
+    cursor.hide();
+    expect(layer().classList.contains('busy')).toBe(false);
+    expect(edgeGlow().hidden).toBe(true);
+    expect(page.title).toBe('Test Page');
   });
 });

@@ -1,3 +1,4 @@
+import { stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type {
   AgentIdentity,
   ConsoleEntry,
@@ -23,7 +24,7 @@ function toTabInfo(tab: chrome.tabs.Tab): TabInfo {
     tabId: tab.id ?? -1,
     windowId: tab.windowId,
     index: tab.index,
-    title: tab.title ?? '',
+    title: stripTabTitleIndicator(tab.title ?? ''),
     url: tab.url || tab.pendingUrl || '',
     active: tab.active,
     pinned: tab.pinned,
@@ -201,7 +202,7 @@ function watchNavigation(tabId: number): NavigationWatch {
   return watch;
 }
 
-export async function handleNavigate(params: Params<'navigate'>, agent: AgentIdentity) {
+export async function handleNavigate(params: Params<'navigate'>, _agent: AgentIdentity) {
   assertNotPaused();
   const tabId = await resolveTabId(params.tabId);
   const action = params.action ?? 'goto';
@@ -213,7 +214,6 @@ export async function handleNavigate(params: Params<'navigate'>, agent: AgentIde
   // start. Pages like chrome://newtab refuse debuggers; the next command attaches after leaving.
   await cdp.ensureAttached(tabId).catch(() => undefined);
   cdp.assertNoDialog(tabId);
-  cdp.notifyContent(tabId, { type: 'CURSOR_STATUS', actionLabel: 'Navigating', agent });
 
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
@@ -257,7 +257,7 @@ export async function handleNavigate(params: Params<'navigate'>, agent: AgentIde
 
   if (waitUntil !== 'none') await cdp.ensureAttached(tabId).catch(() => undefined);
   const tab = await chrome.tabs.get(tabId);
-  return { ok: true, tabId, url: tab.url || tab.pendingUrl, title: tab.title, waitUntil, timedOut };
+  return { ok: true, tabId, url: tab.url || tab.pendingUrl, title: tab.title !== undefined ? stripTabTitleIndicator(tab.title) : undefined, waitUntil, timedOut };
 }
 
 export async function handleWaitFor(params: Params<'wait_for'>) {

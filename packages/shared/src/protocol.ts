@@ -440,6 +440,7 @@ export type ContentMessage =
       agent?: AgentIdentity;
       paused?: boolean;
       settings?: CursorSettings;
+      busy?: boolean;
     }
   | { type: 'CURSOR_HIDE' }
   | {

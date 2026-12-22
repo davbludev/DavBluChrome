@@ -1,4 +1,4 @@
-import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
+import { stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type {
   AgentIdentity,
   ContentMessage,
@@ -21,6 +21,16 @@ import {
   state,
   updateActionLog,
 } from './state.js';
+import {
+  beginTabActivity,
+  clearTabActivity,
+  commandActivityLabel,
+  endTabActivity,
+  isReadOnlyCommand,
+  markTabActivity,
+  resolveActivityTabId,
+  syncTabOnComplete,
+} from './tab-activity.js';
 import * as wsClient from './ws-client.js';
 
 // ============================================================================
@@ -138,14 +148,27 @@ async function dispatch(
     tabId: typeof params.tabId === 'number' ? params.tabId : undefined,
     status: 'running',
   });
+  const activityLabel = commandActivityLabel(command, params);
+  const trackActivity = !!activityLabel && (!state.paused || isReadOnlyCommand(command, params));
+  const activityTabId = trackActivity ? await resolveActivityTabId(command, params) : undefined;
+  if (trackActivity && activityTabId !== undefined) {
+    beginTabActivity(activityTabId, agent, activityLabel);
+  }
   try {
     const result = await handler(params, agent);
     const tabId = (result as { tabId?: unknown } | undefined)?.tabId;
+    if (trackActivity && activityTabId === undefined && typeof tabId === 'number') {
+      markTabActivity(tabId, agent, activityLabel);
+    }
     updateActionLog(logId, { status: 'ok', ...(typeof tabId === 'number' ? { tabId } : {}) });
     return result;
   } catch (error) {
     updateActionLog(logId, { status: 'error', error: cdp.errorMessage(error) });
     throw error;
+  } finally {
+    if (trackActivity && activityTabId !== undefined) {
+      endTabActivity(activityTabId);
+    }
   }
 }
 
@@ -230,7 +253,9 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
         paused: state.paused,
         cursorSettings: state.cursorSettings,
         attachedTabs: tabs.flatMap((tab) =>
-          tab?.id !== undefined ? [{ tabId: tab.id, title: tab.title ?? '', url: tab.url ?? '' }] : [],
+          tab?.id !== undefined
+            ? [{ tabId: tab.id, title: stripTabTitleIndicator(tab.title ?? ''), url: tab.url ?? '' }]
+            : [],
         ),
         recentActions: state.recentActions,
         nativeHostStatus: state.nativeHostStatus,
@@ -259,6 +284,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
     }
     case 'DETACH_TAB':
       await cdp.detach(message.tabId);
+      clearTabActivity(message.tabId);
       cdp.notifyContent(message.tabId, { type: 'CURSOR_HIDE' });
       return { ok: true };
   }
@@ -268,7 +294,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
 // Startup: listeners must be registered synchronously for events to wake the worker
 // ============================================================================
 
-cdp.initCdpListeners();
+cdp.initCdpListeners(clearTabActivity);
 files.initDownloadListeners();
 
 chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
@@ -282,17 +308,14 @@ chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   cdp.forgetTab(tabId);
+  clearTabActivity(tabId);
   clearTabState(tabId);
 });
 
-// New pages start with default HUD state; only tell them when reality differs.
+// New pages start with default HUD state; re-sync active/recent tabs or non-default settings.
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status !== 'complete') return;
-  void loadSettings().then(() => {
-    const { visible, showHud, idleTimeoutMs } = state.cursorSettings;
-    if (!state.paused && visible && showHud && idleTimeoutMs === DEFAULT_CURSOR_IDLE_TIMEOUT_MS) return;
-    cdp.notifyContent(tabId, { type: 'CURSOR_STATUS', paused: state.paused, settings: state.cursorSettings });
-  });
+  void loadSettings().then(() => syncTabOnComplete(tabId));
 });
 
 wsClient.start(dispatch);

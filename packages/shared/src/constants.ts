@@ -18,6 +18,13 @@ export const EXTENSION_PUBLIC_KEY =
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 export const HEARTBEAT_INTERVAL_MS = 18_000;
 export const DEFAULT_CURSOR_IDLE_TIMEOUT_MS = 8_000;
+export const TAB_TITLE_ACTIVE_PREFIX = '✦\u200B ';
+export const TAB_TITLE_PAUSED_PREFIX = '⏸\u200B ';
+const TAB_TITLE_INDICATOR_RE = /^(?:[✦⏸]\u200B\s*)+/;
+
+export function stripTabTitleIndicator(title: string): string {
+  return title.replace(TAB_TITLE_INDICATOR_RE, '');
+}
 export const MAX_CONSOLE_ENTRIES = 500;
 export const MAX_NETWORK_ENTRIES = 500;
 export const MAX_DOWNLOAD_ENTRIES = 200;

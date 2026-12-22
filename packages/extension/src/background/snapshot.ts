@@ -1,3 +1,4 @@
+import { stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type {
   AgentIdentity,
   ExtensionCommandParamsMap,
@@ -59,7 +60,7 @@ export async function handleSnapshot(params: Params<'snapshot'>, _agent: AgentId
   return {
     tabId,
     url: raw.url,
-    title: raw.title,
+    title: stripTabTitleIndicator(raw.title ?? ''),
     viewport: raw.viewport,
     totalRefs: raw.totalRefs,
     treeText: header + raw.treeText,
@@ -184,7 +185,7 @@ export async function handleGetPageContent(params: Params<'get_page_content'>, _
     maxLength,
   });
   const { url, title } = await chrome.tabs.get(tabId);
-  return { tabId, url, title, mode: requested, ...content };
+  return { tabId, url, title: title !== undefined ? stripTabTitleIndicator(title) : undefined, mode: requested, ...content };
 }
 
 export async function handleListFrames(params: Params<'list_frames'>): Promise<FrameInfo[]> {

@@ -23,7 +23,7 @@ async function route(msg: ContentMessage, cursor?: VirtualCursorController) {
       await cursor?.drag(msg.fromX, msg.fromY, msg.toX, msg.toY, msg.durationMs, msg.agent, msg.badgeText);
       break;
     case 'CURSOR_STATUS':
-      cursor?.status(msg.actionLabel, msg.agent, msg.paused, msg.settings);
+      cursor?.status(msg.actionLabel, msg.agent, msg.paused, msg.settings, msg.busy);
       break;
     case 'CURSOR_HIDE':
       cursor?.hide();

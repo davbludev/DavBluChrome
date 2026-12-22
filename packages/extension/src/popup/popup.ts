@@ -22,6 +22,8 @@ function get<T extends HTMLElement = HTMLElement>(id: string) {
 const pause = get<HTMLButtonElement>('pause');
 const visible = get<HTMLInputElement>('visible');
 const showHud = get<HTMLInputElement>('showHud');
+const showEdgeGlow = get<HTMLInputElement>('showEdgeGlow');
+const showTabTitle = get<HTMLInputElement>('showTabTitle');
 const idleTimeout = get<HTMLInputElement>('idleTimeout');
 const bridge = get<HTMLFormElement>('bridge');
 const port = get<HTMLInputElement>('port');
@@ -136,7 +138,9 @@ function render(next: PopupState) {
   if (!updating) {
     visible.checked = next.cursorSettings.visible;
     showHud.checked = next.cursorSettings.showHud;
-    visible.disabled = showHud.disabled = false;
+    showEdgeGlow.checked = next.cursorSettings.showEdgeGlow !== false;
+    showTabTitle.checked = next.cursorSettings.showTabTitle !== false;
+    visible.disabled = showHud.disabled = showEdgeGlow.disabled = showTabTitle.disabled = false;
   }
   if (document.activeElement !== idleTimeout) renderIdleTimeout(next.cursorSettings);
   idleTimeout.disabled = false;
@@ -196,8 +200,13 @@ pause.addEventListener('click', async () => {
 async function updateCursor() {
   if (!state || updating) return;
   updating = true;
-  visible.disabled = showHud.disabled = true;
-  const settings = { visible: visible.checked, showHud: showHud.checked };
+  visible.disabled = showHud.disabled = showEdgeGlow.disabled = showTabTitle.disabled = true;
+  const settings = {
+    visible: visible.checked,
+    showHud: showHud.checked,
+    showEdgeGlow: showEdgeGlow.checked,
+    showTabTitle: showTabTitle.checked,
+  };
   const ok = await send({ type: 'UPDATE_CURSOR_SETTINGS', settings });
   updating = false;
   if (ok) state.cursorSettings = { ...state.cursorSettings, ...settings };
@@ -206,6 +215,8 @@ async function updateCursor() {
 }
 visible.addEventListener('change', updateCursor);
 showHud.addEventListener('change', updateCursor);
+showEdgeGlow.addEventListener('change', updateCursor);
+showTabTitle.addEventListener('change', updateCursor);
 
 idleTimeout.addEventListener('change', async () => {
   if (!state) return;

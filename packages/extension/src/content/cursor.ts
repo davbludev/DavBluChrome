@@ -1,14 +1,35 @@
 import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
 import type { AgentIdentity, CursorSettings, Rect } from '@davblu/chrome-shared';
+import { TabTitleController } from './tab-title.js';
 
 export const OVERLAY_ID = 'davblu-chrome-overlay-root';
 const SKY = '#38BDF8';
 const IDLE_FADE_MS = 420;
+const DEFAULT_SETTINGS: CursorSettings = {
+  visible: true,
+  showHud: true,
+  showEdgeGlow: true,
+  showTabTitle: true,
+  animationSpeed: 1,
+  idleTimeoutMs: DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
+};
 const CSS_TEXT = `
   :host { all: initial; color-scheme: dark; }
   * { box-sizing: border-box; pointer-events: none; }
   [hidden] { display: none !important; }
   .layer, .marks, .effects, .trail { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .layer { --glow: var(--agent); }
+  .layer.paused { --glow: #fbbf24; }
+  .edge-glow {
+    position: absolute; inset: 0; pointer-events: none;
+    border: 2px solid color-mix(in srgb, var(--glow) 68%, transparent);
+    box-shadow:
+      inset 0 0 18px 2px color-mix(in srgb, var(--glow) 46%, transparent),
+      inset 0 0 54px 8px color-mix(in srgb, var(--glow) 18%, transparent);
+    opacity: 0.72;
+  }
+  .layer:not(.paused) .edge-glow { animation: edge-breathe 2.4s ease-in-out infinite; }
+  .layer.busy:not(.paused) .edge-glow { animation: edge-pulse 1.3s ease-in-out infinite; }
   .layer, .marks { font: 600 12px/1.35 system-ui, sans-serif; color: #f8fafc; }
   .pointer, .focus, .ring, .mark, .tag, .hint, .chevron { position: absolute; left: 0; top: 0; }
   .pointer { width: 26px; height: 26px; will-change: transform; }
@@ -46,7 +67,10 @@ const CSS_TEXT = `
   .mark { font: bold 12px/16px ui-monospace, monospace; padding: 0 3px; color: #fff;
     background: #172554; border: 1px solid white; box-shadow: 0 0 0 1px #172554; border-radius: 3px; }
   @keyframes live { 50% { box-shadow: 0 0 7px 2px currentColor; } }
-  @media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } }
+  @keyframes edge-breathe { 0%, 100% { opacity: 0.42; } 50% { opacity: 0.78; } }
+  @keyframes edge-pulse { 0%, 100% { opacity: 0.62; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .dot, .edge-glow { animation: none !important; } }
+  @media print { :host, .layer, .marks { display: none !important; } }
 `;
 
 function div(className: string, ...children: Node[]) {
@@ -78,6 +102,7 @@ function fade(el: Element, ms: number) {
 
 export class VirtualCursorController {
   private readonly host = document.createElement('div');
+  private readonly edgeGlow = div('edge-glow');
   private readonly arrow = vector(26, 'M2 2L23 13L14 15L19 23L15 25L10 17L4 23Z', 'var(--agent)', '#fff');
   private readonly name = div('clip');
   private readonly pointer = div('pointer', this.arrow, div('tag', div('dot'), this.name));
@@ -86,13 +111,13 @@ export class VirtualCursorController {
   private readonly summary = div('clip summary');
   private readonly button = document.createElement('button');
   private readonly hud = div('hud', div('dot'), div('detail', this.title, this.summary), this.button);
-  private readonly layer = div('layer', this.effects, this.pointer, this.hud);
+  private readonly layer = div('layer', this.edgeGlow, this.effects, this.pointer, this.hud);
   private readonly marks = div('marks');
-  private settings: CursorSettings = {
-    visible: true, showHud: true, animationSpeed: 1, idleTimeoutMs: DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
-  };
+  readonly tabTitle = new TabTitleController();
+  private settings: CursorSettings = { ...DEFAULT_SETTINGS };
   private agent?: AgentIdentity;
   private paused = false;
+  private busy = false;
   private placed = false;
   private action = '';
   private finishMove?: () => void;
@@ -109,6 +134,7 @@ export class VirtualCursorController {
     style.textContent = CSS_TEXT;
     this.host.attachShadow({ mode: 'open' }).append(style, this.layer, this.marks);
     this.arrow.classList.add('arrow');
+    this.edgeGlow.setAttribute('aria-hidden', 'true');
     this.pointer.setAttribute('aria-hidden', 'true');
     this.marks.setAttribute('aria-hidden', 'true');
     this.button.type = 'button';
@@ -145,28 +171,36 @@ export class VirtualCursorController {
   private render() {
     this.mount();
     const color = this.agent?.color || SKY;
+    const active = Boolean(this.agent || this.placed);
     this.layer.style.setProperty('--agent', CSS.supports('color', color) ? color : SKY);
     this.layer.classList.toggle('paused', this.paused);
+    this.layer.classList.toggle('busy', this.busy);
     this.name.textContent = this.title.textContent = this.agent?.agentName || 'Agent';
     this.summary.textContent = this.paused ? 'Paused' : this.action || 'Active';
     this.button.textContent = this.paused ? 'Resume' : 'STOP';
+    this.edgeGlow.hidden = this.settings.showEdgeGlow === false || !active;
     this.hud.hidden = !this.settings.showHud || !(this.agent || this.paused);
     this.pointer.hidden = !this.settings.visible || !this.placed;
     this.effects.hidden = !this.settings.visible;
+    const titleMode = this.settings.showTabTitle === false || !active ? 'none' : this.paused ? 'paused' : 'active';
+    this.tabTitle.setMode(titleMode);
   }
 
-  status(actionLabel?: string, agent?: AgentIdentity, paused?: boolean, settings?: CursorSettings) {
+  status(actionLabel?: string, agent?: AgentIdentity, paused?: boolean, settings?: CursorSettings, busy?: boolean) {
     // Pages are told their current state again and again (e.g. after every load). Only real changes
     // may restart the countdown, or it would never run out on a page that keeps loading things.
+    const nextSettings = settings ? { ...DEFAULT_SETTINGS, ...settings } : undefined;
     const changed = (paused !== undefined && paused !== this.paused)
-      || (!!settings && JSON.stringify(settings) !== JSON.stringify(this.settings));
+      || (busy !== undefined && busy !== this.busy)
+      || (!!nextSettings && JSON.stringify(nextSettings) !== JSON.stringify(this.settings));
     if (agent) this.agent = agent;
     if (actionLabel !== undefined) this.action = actionLabel;
     if (paused !== undefined) {
       ++this.pauseRevision;
       this.paused = paused;
     }
-    if (settings) this.settings = settings;
+    if (busy !== undefined) this.busy = busy;
+    if (nextSettings) this.settings = nextSettings;
     if (agent || changed || this.paused) this.restartIdle();
     this.render();
   }
@@ -180,6 +214,7 @@ export class VirtualCursorController {
     this.placed = false;
     this.agent = undefined;
     this.action = '';
+    this.busy = false;
     this.render();
   }
 
@@ -191,17 +226,17 @@ export class VirtualCursorController {
     for (const animation of this.fadeAnims.splice(0)) animation.cancel();
   }
 
-  /** Call after any activity. Paused or still moving means not idle: those restart it when they end. */
+  /** Call after any activity. Paused, busy, or still moving means not idle: those restart it when they end. */
   private restartIdle() {
     this.stopIdle();
     const timeout = this.settings.idleTimeoutMs ?? DEFAULT_CURSOR_IDLE_TIMEOUT_MS;
-    if (timeout <= 0 || this.paused || this.finishMove || !(this.placed || this.agent)) return;
+    if (timeout <= 0 || this.paused || this.busy || this.finishMove || !(this.placed || this.agent)) return;
     this.idleTimer = window.setTimeout(() => this.fadeOutIdle(), timeout);
   }
 
   private fadeOutIdle() {
-    if (this.paused || this.finishMove) return;
-    const targets = [this.pointer, this.hud].filter(el => !el.hidden);
+    if (this.paused || this.busy || this.finishMove) return;
+    const targets = [this.edgeGlow, this.pointer, this.hud].filter(el => !el.hidden);
     if (document.hidden || !targets.length || typeof this.pointer.animate !== 'function'
       || matchMedia('(prefers-reduced-motion: reduce)').matches) return this.hide();
     const generation = ++this.fadeGen;

@@ -196,8 +196,10 @@ export interface ActionLogEntry {
 export interface CursorSettings {
   visible: boolean;
   showHud: boolean;
+  showEdgeGlow?: boolean;
+  showTabTitle?: boolean;
   animationSpeed: number; // multiplier, 1.0 = normal
-  idleTimeoutMs?: number; // ms before auto-hiding cursor & HUD after inactivity; 0 disables auto-hide
+  idleTimeoutMs?: number; // ms before auto-hiding cursor, HUD, and active-tab indicators after inactivity; 0 disables auto-hide
 }
 
 export interface DropFilePayload {

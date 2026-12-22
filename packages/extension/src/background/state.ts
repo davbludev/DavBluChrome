@@ -22,6 +22,8 @@ const MAX_CURSOR_IDLE_TIMEOUT_MS = 300_000;
 const DEFAULT_CURSOR_SETTINGS: CursorSettings = {
   visible: true,
   showHud: true,
+  showEdgeGlow: true,
+  showTabTitle: true,
   animationSpeed: 1,
   idleTimeoutMs: DEFAULT_CURSOR_IDLE_TIMEOUT_MS,
 };
@@ -95,6 +97,8 @@ export function applyCursorSettings(patch: Partial<CursorSettings> | undefined):
   const next = { ...state.cursorSettings };
   if (typeof patch.visible === 'boolean') next.visible = patch.visible;
   if (typeof patch.showHud === 'boolean') next.showHud = patch.showHud;
+  if (typeof patch.showEdgeGlow === 'boolean') next.showEdgeGlow = patch.showEdgeGlow;
+  if (typeof patch.showTabTitle === 'boolean') next.showTabTitle = patch.showTabTitle;
   if (typeof patch.animationSpeed === 'number' && Number.isFinite(patch.animationSpeed)) {
     next.animationSpeed = Math.min(10, Math.max(0.1, patch.animationSpeed));
   }

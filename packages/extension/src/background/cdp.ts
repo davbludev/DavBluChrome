@@ -318,10 +318,11 @@ export async function settleHitTesting(tabId: number): Promise<void> {
 // ============================================================================
 
 /** Registers debugger listeners. Must run synchronously at service worker startup. */
-export function initCdpListeners(): void {
+export function initCdpListeners(onTabDetached?: (tabId: number) => void): void {
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId === undefined) return;
     forgetSession(source.tabId);
+    onTabDetached?.(source.tabId);
     notifyContent(source.tabId, { type: 'CURSOR_HIDE' });
   });
   chrome.debugger.onEvent.addListener((source, method, params) => {
