@@ -9,6 +9,7 @@ import type {
 import * as actions from './actions.js';
 import * as browser from './browser.js';
 import * as cdp from './cdp.js';
+import * as downloadGuard from './download-guard.js';
 import * as files from './files.js';
 import * as snapshot from './snapshot.js';
 import {
@@ -111,7 +112,7 @@ function summarize(command: ExtensionCommandName, params: Record<string, any>): 
     case 'upload_file':
       return `${params.paths?.length ?? 0} file(s) ${target(params)}`.trim();
     case 'download_file':
-      return short(params.url ?? params.filenamePattern ?? 'next download');
+      return short(params.url ?? params.filenamePattern ?? (target(params) || 'next download'));
     case 'evaluate_js':
       return short(params.expression);
     case 'wait_for':
@@ -200,6 +201,7 @@ async function broadcastToTabs(message: ContentMessage): Promise<void> {
 
 async function setPaused(paused: boolean): Promise<void> {
   state.paused = paused; // First and synchronously: running actions check it between steps.
+  if (paused) downloadGuard.disarmAll();
   await Promise.all([
     saveSettings(),
     broadcastToTabs({ type: 'CURSOR_STATUS', paused }),
@@ -283,6 +285,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
       return { ok: reply.ok === true, error: reply.error, nativeHostStatus: state.nativeHostStatus };
     }
     case 'DETACH_TAB':
+      await downloadGuard.disarmTab(message.tabId);
       await cdp.detach(message.tabId);
       clearTabActivity(message.tabId);
       cdp.notifyContent(message.tabId, { type: 'CURSOR_HIDE' });
@@ -295,6 +298,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
 // ============================================================================
 
 cdp.initCdpListeners(clearTabActivity);
+downloadGuard.initDownloadGuard();
 files.initDownloadListeners();
 
 chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
@@ -306,14 +310,24 @@ chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
   return true;
 });
 
+chrome.tabs.onCreated.addListener((tab) => {
+  downloadGuard.onTabCreated(tab);
+});
+
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  downloadGuard.onTabActivated(activeInfo);
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  downloadGuard.forgetTab(tabId);
   cdp.forgetTab(tabId);
   clearTabActivity(tabId);
   clearTabState(tabId);
 });
 
 // New pages start with default HUD state; re-sync active/recent tabs or non-default settings.
-chrome.tabs.onUpdated.addListener((tabId, change) => {
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  downloadGuard.onTabUpdated(tabId, change.url || tab?.pendingUrl);
   if (change.status !== 'complete') return;
   void loadSettings().then(() => syncTabOnComplete(tabId));
 });

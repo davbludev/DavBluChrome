@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   AGENT_COLORS,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TIMEOUT_MS,
   EXTENSION_ID,
   MAX_DROP_FILE_BYTES,
   PROTOCOL_VERSION,
@@ -20,10 +22,11 @@ import {
   saveBase64ToFile,
   validateUploadPaths,
 } from './files.js';
-import { BridgeHub, type BridgeHubOptions } from './hub.js';
+import { BridgeHub, resolveCommandTimeout, type BridgeHubOptions } from './hub.js';
 
 type CommandMessage = Extract<HubToExtensionMessage, { type: 'command' }>;
-type CommandHandler = (message: CommandMessage) => unknown;
+type WelcomeMessage = Extract<HubToExtensionMessage, { type: 'welcome' }>;
+type CommandHandler = (message: CommandMessage) => unknown | Promise<unknown>;
 
 const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const CONFIG: BridgeConfig = { port: 0, token: 'test-token', requireExtensionToken: false };
@@ -74,7 +77,7 @@ function getUpgradeRejection(port: number, pathname: string, origin?: string): P
 function connectExtension(
   port: number,
   options: { browserId?: string; token?: string; onCommand?: CommandHandler } = {},
-): Promise<{ socket: WebSocket; welcome: HubToExtensionMessage }> {
+): Promise<{ socket: WebSocket; welcome: WelcomeMessage; uploadToken: string }> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/extension`, { origin: EXTENSION_ORIGIN });
     socket.on('error', reject);
@@ -95,16 +98,57 @@ function connectExtension(
     });
     socket.on('message', (data) => {
       const message = JSON.parse(data.toString()) as HubToExtensionMessage;
-      if (message.type === 'welcome') resolve({ socket, welcome: message });
-      if (message.type !== 'command' || !options.onCommand) return;
-      let response: object;
-      try {
-        response = { ok: true, result: options.onCommand(message) };
-      } catch (error) {
-        response = { ok: false, error: (error as Error).message, code: 'TEST_ERROR' };
+      if (message.type === 'welcome') {
+        resolve({ socket, welcome: message, uploadToken: message.uploadToken ?? '' });
       }
-      socket.send(JSON.stringify({ type: 'response', id: message.id, ...response }));
+      if (message.type !== 'command' || !options.onCommand) return;
+      void Promise.resolve()
+        .then(() => options.onCommand!(message))
+        .then(
+          (result) => ({ ok: true, result }),
+          (error: unknown) => ({
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            code: 'TEST_ERROR',
+          }),
+        )
+        .then((response) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'response', id: message.id, ...response }));
+          }
+        });
     });
+  });
+}
+
+function rawHttpRequest(
+  port: number,
+  method: string,
+  reqPath: string,
+  headers: Record<string, string | string[]> = {},
+  body?: Buffer | string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, method, path: reqPath, headers },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            parsed = { raw: text };
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
   });
 }
 
@@ -179,6 +223,7 @@ describe('WebSocket /extension', () => {
       protocolVersion: PROTOCOL_VERSION,
       serverVersion: '0.1.1',
       browserId: 'browser-1',
+      uploadToken: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(hub.getBrowsers()).toMatchObject([{ browserId: 'browser-1', browserName: 'Chrome' }]);
 
@@ -287,7 +332,10 @@ describe('invoke', () => {
     });
     expect(download).toMatchObject({ id: 1, savedPath: destPath });
     expect(await fs.readFile(destPath, 'utf8')).toBe('download');
-    expect(received[0].params).toEqual({ url: 'https://example.com/f' });
+    expect(received[0].params).toEqual({
+      url: 'https://example.com/f',
+      transferId: expect.any(String),
+    });
 
     for (const command of ['screenshot', 'print_pdf'] as const) {
       const savePath = path.join(tempDir, 'captures', command);
@@ -424,5 +472,443 @@ describe('files', () => {
     const target = path.join(tempDir, 'deep', 'file.bin');
     expect(await saveBase64ToFile('AP8=', target)).toBe(target);
     expect(await fs.readFile(target)).toEqual(Buffer.from([0, 255]));
+  });
+});
+
+describe('resolveCommandTimeout', () => {
+  it('defaults download_file to DEFAULT_DOWNLOAD_TIMEOUT_MS + margin while preserving other commands', () => {
+    expect(resolveCommandTimeout({})).toBe(DEFAULT_COMMAND_TIMEOUT_MS);
+    expect(resolveCommandTimeout({}, undefined, 'click')).toBe(DEFAULT_COMMAND_TIMEOUT_MS);
+    expect(resolveCommandTimeout({}, undefined, 'download_file')).toBe(
+      DEFAULT_DOWNLOAD_TIMEOUT_MS + 5_000,
+    );
+    expect(resolveCommandTimeout({ timeoutMs: 10_000 }, undefined, 'download_file')).toBe(
+      DEFAULT_COMMAND_TIMEOUT_MS,
+    );
+    expect(resolveCommandTimeout({ timeoutMs: 90_000 }, undefined, 'download_file')).toBe(95_000);
+    expect(resolveCommandTimeout({}, 2_000, 'download_file')).toBe(2_000);
+  });
+});
+
+describe('HTTP /downloads silent upload endpoints', () => {
+  const originalDownloadsDir = process.env.DAVBLU_CHROME_DOWNLOADS_DIR;
+  let downloadsDir: string;
+
+  beforeEach(async () => {
+    downloadsDir = path.join(tempDir, 'Downloads');
+    await fs.mkdir(downloadsDir, { recursive: true });
+    process.env.DAVBLU_CHROME_DOWNLOADS_DIR = downloadsDir;
+  });
+
+  afterEach(() => {
+    if (originalDownloadsDir === undefined) delete process.env.DAVBLU_CHROME_DOWNLOADS_DIR;
+    else process.env.DAVBLU_CHROME_DOWNLOADS_DIR = originalDownloadsDir;
+  });
+
+  it('streams a single-shot transfer directly to destPath with zero Downloads leftovers', async () => {
+    const { hub, port } = await startHub();
+    let token = '';
+    const ext = await connectExtension(port, {
+      onCommand: async (message) => {
+        const transferId = String(message.params.transferId);
+        const uploadRes = await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${transferId}`,
+          {
+            Origin: EXTENSION_ORIGIN,
+            'X-DavBlu-Upload-Token': token,
+            'X-DavBlu-Filename': 'ignored-when-destpath.txt',
+            'X-DavBlu-Expected-Bytes': '14',
+          },
+          'silent-payload',
+        );
+        expect(uploadRes.status).toBe(200);
+        return {
+          id: -1,
+          url: 'https://example.com/file.txt',
+          filename: String(uploadRes.body.savedPath),
+          state: 'complete',
+          fileSize: 14,
+          bytesReceived: 14,
+          startTime: new Date().toISOString(),
+          capturedSilently: true,
+        };
+      },
+    });
+    token = ext.uploadToken;
+
+    const destPath = path.join(tempDir, 'out', 'direct.txt');
+    const result = await hub.invoke({
+      command: 'download_file',
+      params: { url: 'https://example.com/file.txt', destPath },
+    });
+
+    expect(result).toMatchObject({
+      id: -1,
+      filename: destPath,
+      savedPath: destPath,
+      capturedSilently: true,
+    });
+    expect(await fs.readFile(destPath, 'utf8')).toBe('silent-payload');
+    expect(await fs.readdir(downloadsDir)).toEqual([]);
+  });
+
+  it('streams a chunked transfer into default Downloads when destPath is omitted', async () => {
+    const { hub, port } = await startHub();
+    let token = '';
+    const ext = await connectExtension(port, {
+      onCommand: async (message) => {
+        const transferId = String(message.params.transferId);
+        const c0 = await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${transferId}/chunk`,
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': token, 'X-DavBlu-Seq': '0' },
+          'chunk-0-',
+        );
+        expect(c0).toEqual({ status: 200, body: { ok: true, bytesReceived: 8 } });
+
+        const c1 = await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${transferId}/chunk`,
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': token, 'X-DavBlu-Seq': '1' },
+          'chunk-1',
+        );
+        expect(c1).toEqual({ status: 200, body: { ok: true, bytesReceived: 15 } });
+
+        const fin = await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${transferId}/finish`,
+          {
+            Origin: EXTENSION_ORIGIN,
+            'X-DavBlu-Upload-Token': token,
+            'X-DavBlu-Filename': 'report.csv',
+            'X-DavBlu-Expected-Bytes': '15',
+          },
+        );
+        expect(fin.status).toBe(200);
+        return {
+          id: -2,
+          url: 'https://example.com/report.csv',
+          filename: String(fin.body.savedPath),
+          state: 'complete',
+          fileSize: 15,
+          bytesReceived: 15,
+          startTime: new Date().toISOString(),
+        };
+      },
+    });
+    token = ext.uploadToken;
+
+    const result = (await hub.invoke({
+      command: 'download_file',
+      params: { url: 'https://example.com/report.csv' },
+    })) as Record<string, unknown>;
+
+    const expectedPath = path.join(downloadsDir, 'report.csv');
+    expect(result).toMatchObject({ filename: expectedPath, savedPath: expectedPath });
+    expect(await fs.readFile(expectedPath, 'utf8')).toBe('chunk-0-chunk-1');
+  });
+
+  it('supports proactive capture + waitForClick default move vs move: false and single consumption', async () => {
+    const { hub, port } = await startHub();
+    let captureIdToReturn = '';
+    const ext = await connectExtension(port, {
+      onCommand: () => ({
+        id: -3,
+        url: 'https://example.com/auto.zip',
+        filename: path.join(downloadsDir, 'auto.zip'),
+        state: 'complete',
+        fileSize: 6,
+        bytesReceived: 6,
+        startTime: new Date().toISOString(),
+        captureId: captureIdToReturn,
+      }),
+    });
+
+    // 1) Single-shot proactive capture -> default move (move omitted)
+    const cap1 = await rawHttpRequest(
+      port,
+      'POST',
+      '/downloads/capture',
+      {
+        Origin: EXTENSION_ORIGIN,
+        'X-DavBlu-Upload-Token': ext.uploadToken,
+        'X-DavBlu-Filename': 'auto.zip',
+      },
+      'zip-01',
+    );
+    expect(cap1.status).toBe(200);
+    captureIdToReturn = String(cap1.body.captureId);
+    const cap1Path = String(cap1.body.savedPath);
+
+    const movedDest = path.join(tempDir, 'moved', 'auto.zip');
+    const movedResult = (await hub.invoke({
+      command: 'download_file',
+      params: { waitForClick: true, destPath: movedDest },
+    })) as Record<string, unknown>;
+
+    expect(movedResult.savedPath).toBe(movedDest);
+    expect(movedResult.captureId).toBeUndefined();
+    expect(await fs.readFile(movedDest, 'utf8')).toBe('zip-01');
+    await expect(fs.stat(cap1Path)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Re-consuming the same captureId fails
+    await expect(
+      hub.invoke({
+        command: 'download_file',
+        params: { waitForClick: true, destPath: path.join(tempDir, 'again.zip') },
+      }),
+    ).rejects.toThrow(/already consumed/i);
+
+    // 2) Chunked proactive capture -> move: false (keeps Downloads copy)
+    const initRes = await rawHttpRequest(port, 'POST', '/downloads/capture', {
+      Origin: EXTENSION_ORIGIN,
+      'X-DavBlu-Upload-Token': ext.uploadToken,
+      'X-DavBlu-Chunked': '1',
+      'X-DavBlu-Filename': 'keep.bin',
+    });
+    expect(initRes.status).toBe(200);
+    const cap2Id = String(initRes.body.captureId);
+    await rawHttpRequest(
+      port,
+      'POST',
+      `/downloads/capture/${cap2Id}/chunk`,
+      { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': ext.uploadToken, 'X-DavBlu-Seq': '0' },
+      'keepme',
+    );
+    const finRes = await rawHttpRequest(port, 'POST', `/downloads/capture/${cap2Id}/finish`, {
+      Origin: EXTENSION_ORIGIN,
+      'X-DavBlu-Upload-Token': ext.uploadToken,
+      'X-DavBlu-Expected-Bytes': '6',
+    });
+    expect(finRes.status).toBe(200);
+    captureIdToReturn = cap2Id;
+    const cap2Path = String(finRes.body.savedPath);
+
+    const copiedDest = path.join(tempDir, 'copied', 'keep.bin');
+    const copiedResult = (await hub.invoke({
+      command: 'download_file',
+      params: { waitForClick: true, destPath: copiedDest, move: false },
+    })) as Record<string, unknown>;
+    expect(copiedResult.savedPath).toBe(copiedDest);
+    expect(copiedResult.captureId).toBeUndefined();
+    expect(await fs.readFile(copiedDest, 'utf8')).toBe('keepme');
+    expect(await fs.readFile(cap2Path, 'utf8')).toBe('keepme');
+  });
+
+  it('enforces strict extension-only auth, cross-browser isolation, and disconnect invalidation', async () => {
+    const { hub, port } = await startHub({
+      downloadStoreOptions: { maxChunkBytes: 8, maxDownloadBytes: 16 },
+    });
+    let capturedTransferId = '';
+    const b1 = await connectExtension(port, {
+      browserId: 'browser-1',
+      onCommand: (message) => {
+        capturedTransferId = String(message.params.transferId);
+        // Keep command pending until test finishes cross-browser check.
+        return new Promise((resolve) => setTimeout(() => resolve({ state: 'complete' }), 200));
+      },
+    });
+    const b2 = await connectExtension(port, { browserId: 'browser-2' });
+
+    // Missing Origin -> 403
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          { 'X-DavBlu-Upload-Token': b1.uploadToken },
+          'x',
+        )
+      ).status,
+    ).toBe(403);
+
+    // Localhost web page Origin -> 403
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          { Origin: 'http://localhost:3000', 'X-DavBlu-Upload-Token': b1.uploadToken },
+          'x',
+        )
+      ).status,
+    ).toBe(403);
+
+    // Wrong extension ID -> 403
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          {
+            Origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            'X-DavBlu-Upload-Token': b1.uploadToken,
+          },
+          'x',
+        )
+      ).status,
+    ).toBe(403);
+
+    // Missing / wrong / duplicate token -> 401
+    expect(
+      (await rawHttpRequest(port, 'POST', '/downloads/capture', { Origin: EXTENSION_ORIGIN }, 'x'))
+        .status,
+    ).toBe(401);
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': 'wrong-token' },
+          'x',
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': [b1.uploadToken, b1.uploadToken] },
+          'x',
+        )
+      ).status,
+    ).toBe(401);
+
+    // Even with allowTestOrigin=true, http://localhost:* must STILL be rejected!
+    const testOriginHub = await startHub({ allowTestOrigin: true });
+    const testExt = await connectExtension(testOriginHub.port, { browserId: 'test-b' });
+    expect(
+      (
+        await rawHttpRequest(
+          testOriginHub.port,
+          'POST',
+          '/downloads/capture',
+          { Origin: 'http://localhost:5173', 'X-DavBlu-Upload-Token': testExt.uploadToken },
+          'x',
+        )
+      ).status,
+    ).toBe(403);
+
+    // Cross-browser transferId rejected with 403
+    const pendingInvoke = hub.invoke({
+      browserId: 'browser-1',
+      command: 'download_file',
+      params: { url: 'https://example.com/a' },
+    });
+    await expect.poll(() => capturedTransferId).not.toBe('');
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${capturedTransferId}`,
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': b2.uploadToken },
+          'hijack',
+        )
+      ).status,
+    ).toBe(403);
+    await pendingInvoke;
+
+    // Byte-cap overflow cleanly returns 413
+    const overflowRes = await rawHttpRequest(
+      port,
+      'POST',
+      '/downloads/capture',
+      { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': b1.uploadToken },
+      '0123456789',
+    );
+    expect(overflowRes.status).toBe(413);
+
+    // Disconnect invalidates uploadToken and cleans up open temp files
+    const initCap = await rawHttpRequest(port, 'POST', '/downloads/capture', {
+      Origin: EXTENSION_ORIGIN,
+      'X-DavBlu-Upload-Token': b1.uploadToken,
+      'X-DavBlu-Chunked': '1',
+    });
+    await rawHttpRequest(
+      port,
+      'POST',
+      `/downloads/capture/${String(initCap.body.captureId)}/chunk`,
+      { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': b1.uploadToken, 'X-DavBlu-Seq': '0' },
+      'part',
+    );
+    expect((await fs.readdir(downloadsDir)).some((f) => f.endsWith('.davblu.tmp'))).toBe(true);
+
+    b1.socket.close();
+    await expect.poll(() => hub.getBrowsers().some((b) => b.browserId === 'browser-1')).toBe(false);
+    await expect.poll(async () => await fs.readdir(downloadsDir)).toEqual([]);
+
+    expect(
+      (
+        await rawHttpRequest(
+          port,
+          'POST',
+          '/downloads/capture',
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': b1.uploadToken },
+          'late',
+        )
+      ).status,
+    ).toBe(401);
+  });
+
+  it('aborts incomplete transfer on RPC error without deleting an already-committed destPath', async () => {
+    const { hub, port } = await startHub();
+    let token = '';
+    let mode: 'partial' | 'committed' = 'partial';
+
+    const ext = await connectExtension(port, {
+      onCommand: async (message) => {
+        const transferId = String(message.params.transferId);
+        if (mode === 'partial') {
+          await rawHttpRequest(
+            port,
+            'POST',
+            `/downloads/transfers/${transferId}/chunk`,
+            { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': token, 'X-DavBlu-Seq': '0' },
+            'incomplete',
+          );
+          throw new Error('extension failed mid-transfer');
+        }
+        await rawHttpRequest(
+          port,
+          'POST',
+          `/downloads/transfers/${transferId}`,
+          { Origin: EXTENSION_ORIGIN, 'X-DavBlu-Upload-Token': token },
+          'already-saved',
+        );
+        throw new Error('late rpc failure');
+      },
+    });
+    token = ext.uploadToken;
+
+    const partialDest = path.join(tempDir, 'partial-dir', 'a.txt');
+    await expect(
+      hub.invoke({
+        command: 'download_file',
+        params: { url: 'https://example.com/a', destPath: partialDest },
+      }),
+    ).rejects.toThrow(/extension failed mid-transfer/);
+    expect(await fs.readdir(path.dirname(partialDest))).toEqual([]);
+
+    mode = 'committed';
+    const committedDest = path.join(tempDir, 'committed-dir', 'b.txt');
+    await expect(
+      hub.invoke({
+        command: 'download_file',
+        params: { url: 'https://example.com/b', destPath: committedDest },
+      }),
+    ).rejects.toThrow(/late rpc failure/);
+    expect(await fs.readFile(committedDest, 'utf8')).toBe('already-saved');
   });
 });

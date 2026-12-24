@@ -11,6 +11,7 @@ import type {
 import { assertNotPaused, resolveTab, resolveTabId } from './actions.js';
 import * as cdp from './cdp.js';
 import { errorMessage, sleep } from './cdp.js';
+import * as downloadGuard from './download-guard.js';
 import { state } from './state.js';
 
 type Params<K extends keyof ExtensionCommandParamsMap> = ExtensionCommandParamsMap[K];
@@ -75,11 +76,19 @@ export async function handleManageTab(params: Params<'manage_tab'>) {
   assertNotPaused();
   switch (params.action) {
     case 'open': {
-      const tab = await chrome.tabs.create({
-        url: params.url ? normalizeUrl(params.url) : 'about:blank',
-        active: params.active ?? false,
-        windowId: params.windowId,
-      });
+      const targetUrl = params.url ? normalizeUrl(params.url) : 'about:blank';
+      const tab = await downloadGuard.withAgentTabCreation(params.url ? targetUrl : undefined, () =>
+        chrome.tabs.create({
+          url: targetUrl,
+          active: params.active ?? false,
+          windowId: params.windowId,
+        }),
+      );
+      if (tab.id !== undefined) {
+        await downloadGuard
+          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined })
+          .catch(() => undefined);
+      }
       return { ok: true, tabId: tab.id, tab: toTabInfo(tab) };
     }
     case 'close': {
@@ -98,6 +107,8 @@ export async function handleManageTab(params: Params<'manage_tab'>) {
     }
     case 'reload': {
       const tabId = await resolveTabId(params.tabId);
+      await downloadGuard.armTab(tabId).catch(() => undefined);
+      assertNotPaused();
       await chrome.tabs.reload(tabId, { bypassCache: params.bypassCache ?? false });
       return { ok: true, tabId };
     }
@@ -128,12 +139,20 @@ export async function handleManageTab(params: Params<'manage_tab'>) {
     case 'new_window': {
       const { width, height, left, top } = params;
       const special = params.state && params.state !== 'normal' ? params.state : undefined;
-      const window = await chrome.windows.create({
-        url: params.url ? normalizeUrl(params.url) : 'about:blank',
-        // Chrome rejects bounds or an explicit focus flag together with a non-normal state.
-        ...(special ? { state: special } : { focused: params.active ?? false, width, height, left, top }),
-      });
+      const targetUrl = params.url ? normalizeUrl(params.url) : 'about:blank';
+      const window = await downloadGuard.withAgentTabCreation(params.url ? targetUrl : undefined, () =>
+        chrome.windows.create({
+          url: targetUrl,
+          // Chrome rejects bounds or an explicit focus flag together with a non-normal state.
+          ...(special ? { state: special } : { focused: params.active ?? false, width, height, left, top }),
+        }),
+      );
       const tab = window?.tabs?.[0];
+      if (tab?.id !== undefined) {
+        await downloadGuard
+          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined })
+          .catch(() => undefined);
+      }
       return {
         ok: true,
         tabId: tab?.id,
@@ -214,6 +233,10 @@ export async function handleNavigate(params: Params<'navigate'>, _agent: AgentId
   // start. Pages like chrome://newtab refuse debuggers; the next command attaches after leaving.
   await cdp.ensureAttached(tabId).catch(() => undefined);
   cdp.assertNoDialog(tabId);
+  await downloadGuard
+    .armTab(tabId, { pendingUrl: action === 'goto' && params.url ? normalizeUrl(params.url) : undefined })
+    .catch(() => undefined);
+  assertNotPaused();
 
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
@@ -256,6 +279,7 @@ export async function handleNavigate(params: Params<'navigate'>, _agent: AgentId
   }
 
   if (waitUntil !== 'none') await cdp.ensureAttached(tabId).catch(() => undefined);
+  await downloadGuard.armTab(tabId).catch(() => undefined);
   const tab = await chrome.tabs.get(tabId);
   return { ok: true, tabId, url: tab.url || tab.pendingUrl, title: tab.title !== undefined ? stripTabTitleIndicator(tab.title) : undefined, waitUntil, timedOut };
 }
@@ -305,6 +329,8 @@ export async function handleEvaluateJs(params: Params<'evaluate_js'>) {
   const tabId = await resolveTabId(params.tabId);
   await cdp.ensureAttached(tabId);
   cdp.assertNoDialog(tabId);
+  await downloadGuard.armTab(tabId).catch(() => undefined);
+  assertNotPaused();
   const frame = await cdp.resolveChildFrame(tabId, params.frameId);
   const contextId = frame ? await cdp.getMainWorldContext(tabId, frame) : undefined;
   const awaitPromise = params.awaitPromise ?? true;

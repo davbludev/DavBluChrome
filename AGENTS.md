@@ -5,10 +5,10 @@ Unified MCP server (`http://127.0.0.1:19222/mcp`), local Bridge Hub (`ws://127.0
 ## Packages & Entrypoints
 
 - `packages/shared/src/` — shared protocol, types, and constants (`constants.ts`, `types.ts`, `protocol.ts`, `index.ts`).
-- `packages/bridge/src/` — WebSocket Bridge Hub (`hub.ts`), stdio client (`client.ts`), auth (`auth.ts`), file copy/download helper (`files.ts`), native messaging host (`native-host.ts`), Windows autostart/registry setup (`windows-setup.ts`).
+- `packages/bridge/src/` — WebSocket Bridge Hub (`hub.ts`), atomic silent-download transfer/capture store (`download-store.ts`), stdio client (`client.ts`), auth (`auth.ts`), file copy/download helper (`files.ts`), native messaging host (`native-host.ts`), Windows autostart/registry setup (`windows-setup.ts`).
 - `packages/mcp-server/src/` — CLI (`cli.ts`), Streamable HTTP & stdio MCP servers (`server.ts`), dispatcher (`dispatcher.ts`), and 28 MCP tools in `tools/` (`browsers-tabs.ts`, `inspect.ts`, `interact.ts`, `files.ts`, `devtools.ts`, `common.ts`).
 - `packages/extension/src/`:
-  - `background/` — service worker command dispatcher (`index.ts`), CDP session/frame/content-script messaging (`cdp.ts`), per-tab activity & live status tracking (`tab-activity.ts`, `tab-activity.test.ts`), input/cursor actions & child-frame DOM helper (`actions.ts`), tabs/navigation/eval/cookies/emulation/clipboard (`browser.ts`), snapshot/screenshot/PDF (`snapshot.ts`), uploads/downloads (`files.ts`), persisted & per-tab state (`state.ts`), WebSocket & native host client (`ws-client.ts`).
+  - `background/` — service worker command dispatcher (`index.ts`), CDP session/frame/content-script messaging (`cdp.ts`), per-tab activity & live status tracking (`tab-activity.ts`, `tab-activity.test.ts`), input/cursor actions & child-frame DOM helper (`actions.ts`), tabs/navigation/eval/cookies/emulation/clipboard (`browser.ts`), snapshot/screenshot/PDF (`snapshot.ts`), uploads/downloads (`files.ts`), 3-layer silent download guard & pure helpers (`download-guard.ts`, `download-utils.ts`), persisted & per-tab state (`state.ts`), WebSocket & native host client (`ws-client.ts`).
   - `content/` — top-frame message router (`index.ts`), Shadow DOM virtual cursor + neon edge glow + HUD + annotations (`cursor.ts`, `cursor.test.ts`), tab-title prefix controller (`tab-title.ts`, `tab-title.test.ts`), DOM snapshot/locator/form/storage helpers (`dom-helpers.ts`).
   - `popup/` — extension popup UI (`popup.html`, `popup.css`, `popup.ts`).
   - `offscreen/` — clipboard & Brave detection (`offscreen.html`, `offscreen.ts`).
@@ -18,7 +18,7 @@ Unified MCP server (`http://127.0.0.1:19222/mcp`), local Bridge Hub (`ws://127.0
 
 - `pnpm build` — builds all 4 packages (`--workspace-concurrency=1`, shared first) and `packages/extension/dist/`.
 - `pnpm typecheck` — `tsc --noEmit` across all 4 packages (run `pnpm build` first if `packages/shared` changed).
-- `pnpm test` — Vitest suite (`cursor.test.ts`, `server.test.ts`, `hub.test.ts`).
+- `pnpm test` — Vitest suite across `bridge`, `mcp-server`, and `extension` (8 test files).
 - `pnpm dev:extension` — watch-builds the extension into `packages/extension/dist/`.
 
 ## Key Seams
@@ -26,6 +26,7 @@ Unified MCP server (`http://127.0.0.1:19222/mcp`), local Bridge Hub (`ws://127.0
 - **Command flow:** MCP tool -> `dispatcher.ts` -> Bridge Hub -> `ws-client.ts` -> `background/index.ts` `dispatch(command, params, agent)` -> handler -> `cdp.ts` (`ensureAttached`, `sendToContent`, `notifyContent`, `requestContent`).
 - **HUD & cursor settings:** persisted in `chrome.storage.local` via `background/state.ts` (`applyCursorSettings` validates/clamps); broadcast via `CURSOR_STATUS` to top-frame content scripts.
 - **Screenshots & annotations:** `background/snapshot.ts` sends `SHOW_ANNOTATIONS` / `CLEAR_ANNOTATIONS` and toggles `CURSOR_SET_VISIBILITY_TEMP`.
+- **Silent agent downloads:** `download-guard.ts` streams agent downloads directly to `BridgeHub` `/downloads/transfers/*` and `/downloads/capture*` (authenticated by per-connection `uploadToken` + exact `chrome-extension://${EXTENSION_ID}` origin) via sequential HTTP/1.1 chunk POSTs, bypassing Chrome's Save As confirmation while leaving human manual downloads untouched.
 
 ## Invariants
 
@@ -33,4 +34,5 @@ Unified MCP server (`http://127.0.0.1:19222/mcp`), local Bridge Hub (`ws://127.0
 - **Overlay isolation:** `VirtualCursorController` mounts inside Shadow DOM (`#davblu-chrome-overlay-root`, `pointer-events: none`); `dom-helpers.ts` skips `#davblu-chrome-overlay-root` during snapshots/queries.
 - **Independent temp hiding:** `CURSOR_SET_VISIBILITY_TEMP` toggles `.layer.hidden`; `render()` and idle auto-hide must never overwrite `.layer.hidden` so screenshots stay clean.
 - **Human STOP authority:** only the user in the browser (popup or in-page HUD) can resume after STOP; remote `set_paused(false)` is rejected while paused.
+- **Silent download isolation:** agent downloads never trigger OS Save As dialogs (even with `PromptForDownload` enabled); every `Fetch.requestPaused` settles via non-reattaching `cdp.sendRaw`; `onDeterminingFilename` requires strict positive attribution so human downloads always pass through synchronously untouched.
 - **Map discipline:** keep this file `<= 120` lines.

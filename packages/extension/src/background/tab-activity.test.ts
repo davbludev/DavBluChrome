@@ -58,6 +58,7 @@ describe('commandActivityLabel', () => {
     expect(commandActivityLabel('list_tabs', {})).toBeUndefined();
     expect(commandActivityLabel('downloads', {})).toBeUndefined();
     expect(commandActivityLabel('download_file', {})).toBeUndefined();
+    expect(commandActivityLabel('download_file', { waitForClick: true })).toBeUndefined();
     expect(commandActivityLabel('get_status', {})).toBeUndefined();
     expect(commandActivityLabel('set_paused', {})).toBeUndefined();
     expect(commandActivityLabel('set_cursor_settings', {})).toBeUndefined();
@@ -89,6 +90,10 @@ describe('commandActivityLabel', () => {
     expect(commandActivityLabel('form_control', {})).toBeTruthy();
     expect(commandActivityLabel('handle_dialog', {})).toBeTruthy();
     expect(commandActivityLabel('upload_file', {})).toBeTruthy();
+    expect(commandActivityLabel('download_file', { tabId: 5 })).toBe('Downloading');
+    expect(commandActivityLabel('download_file', { ref: 'e4' })).toBe('Downloading');
+    expect(commandActivityLabel('download_file', { selector: 'a.download' })).toBe('Downloading');
+    expect(commandActivityLabel('download_file', { x: 10, y: 20 })).toBe('Downloading');
     expect(commandActivityLabel('evaluate_js', {})).toBeTruthy();
     expect(commandActivityLabel('console_logs', {})).toBeTruthy();
     expect(commandActivityLabel('network_requests', {})).toBeTruthy();

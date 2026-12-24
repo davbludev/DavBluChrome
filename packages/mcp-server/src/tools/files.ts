@@ -1,7 +1,17 @@
+import { DEFAULT_DOWNLOAD_TIMEOUT_MS } from '@davblu/chrome-shared';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { BrowserDispatcher } from '../dispatcher.js';
-import { assertPoint, browserShape, defineCommandTool, pointShape, requireArg, tabShape } from './common.js';
+import {
+  assertPoint,
+  browserShape,
+  defineCommandTool,
+  focusTabField,
+  frameIdField,
+  pointShape,
+  requireArg,
+  tabShape,
+} from './common.js';
 
 export function registerFileTools(server: McpServer, dispatcher: BrowserDispatcher): void {
   defineCommandTool(server, dispatcher, {
@@ -23,10 +33,13 @@ export function registerFileTools(server: McpServer, dispatcher: BrowserDispatch
     name: 'download_file',
     title: 'Download file',
     description:
-      "Download a file using the browser's session and wait until it finishes. Pass url for a direct download. For a download started by a click, click first, then call with waitForClick=true, plus sinceTimestamp (from just before the click) or filenamePattern to pick the right one. destPath copies the finished file there.",
+      'Download a file silently using the browser session without OS Save As dialogs and wait until it finishes. Pass url for a direct silent download, OR pass a click target (ref/selector/text/x,y) plus optional destPath to click and wait (including redirect/countdown pages), OR waitForClick=true to collect a download triggered by an earlier click or countdown. Omitting destPath saves silently into the system Downloads folder and returns savedPath.',
     input: {
       ...tabShape,
       url: z.string().optional().describe('Direct download URL.'),
+      ...pointShape,
+      frameId: frameIdField,
+      focusTab: focusTabField,
       filename: z.string().optional().describe("Name to use in the browser's download folder."),
       waitForClick: z.boolean().optional().describe('Wait for a download triggered by the page.'),
       sinceTimestamp: z
@@ -38,12 +51,27 @@ export function registerFileTools(server: McpServer, dispatcher: BrowserDispatch
         .string()
         .optional()
         .describe('Absolute local file path (including the filename) to save to. Replaces an existing file.'),
-      move: z.boolean().optional().describe('Move to destPath instead of copying.'),
-      timeoutMs: z.number().int().positive().optional().describe('Raise this for large files.'),
+      move: z
+        .boolean()
+        .optional()
+        .describe(
+          'Move to destPath instead of copying. Proactive silent captures move by default unless move=false; legacy Chrome downloads copy unless move=true.',
+        ),
+      timeoutMs: z.number().int().positive().optional().describe('Timeout in ms (default 60000). Raise for large files.'),
     },
     annotations: { openWorldHint: true },
-    validate: ({ move, destPath }) => {
-      if (move) requireArg(destPath, 'destPath', 'move=true');
+    expectedMs: ({ timeoutMs }) => timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS,
+    validate: (args) => {
+      assertPoint(args, { required: false });
+      const hasTarget =
+        Boolean(args.ref || args.selector || args.text) || args.x !== undefined || args.y !== undefined;
+      if (args.url && hasTarget) {
+        throw new Error('Cannot combine "url" with a click target (ref, selector, text, x, y).');
+      }
+      if (args.url && args.waitForClick) {
+        throw new Error('Cannot combine "url" with waitForClick=true.');
+      }
+      if (args.move) requireArg(args.destPath, 'destPath', 'move=true');
     },
   });
 

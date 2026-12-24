@@ -44,6 +44,7 @@ export const state = {
   autoDialogAction: new Map<number, AutoDialogAction>(),
 
   // In-memory, global
+  uploadToken: '',
   downloads: new Map<number, DownloadInfo>(),
   recentActions: [] as ActionLogEntry[],
   browserBrand: 'Unknown' as BrowserBrand,
@@ -123,6 +124,12 @@ export function updateActionLog(id: string, patch: Partial<Omit<ActionLogEntry, 
 }
 
 let nextConsoleId = 1;
+let silentDownloadId = 0;
+
+/** Negative integer namespace so silent downloads can never collide with Chrome's positive IDs. */
+export function nextSilentDownloadId(): number {
+  return --silentDownloadId;
+}
 
 export function pushConsoleEntry(tabId: number, entry: Omit<ConsoleEntry, 'id'>): void {
   let entries = state.consoleLogs.get(tabId);

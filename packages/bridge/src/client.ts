@@ -156,7 +156,7 @@ export class HubClient {
         params: resolveLocalPaths(params),
         timeoutMs,
       },
-      resolveCommandTimeout(params, timeoutMs) + RESPONSE_GRACE_MS,
+      resolveCommandTimeout(params, timeoutMs, command) + RESPONSE_GRACE_MS,
     );
   }
 

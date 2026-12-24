@@ -1,3 +1,4 @@
+import { DEFAULT_DOWNLOAD_TIMEOUT_MS } from '@davblu/chrome-shared';
 import type { AgentIdentity, DownloadInfo, ExtensionCommandParamsMap } from '@davblu/chrome-shared';
 import {
   assertNotPaused,
@@ -14,6 +15,7 @@ import {
 import type { ElementHandle, ResolvedTarget } from './actions.js';
 import * as cdp from './cdp.js';
 import { errorMessage } from './cdp.js';
+import * as downloadGuard from './download-guard.js';
 import { putDownload, state } from './state.js';
 
 type Params<K extends keyof ExtensionCommandParamsMap> = ExtensionCommandParamsMap[K];
@@ -246,15 +248,19 @@ function nextDownloadEvent(ms: number): Promise<void> {
 
 /** Registers download listeners. Must run synchronously at service worker startup. */
 export function initDownloadListeners(): void {
+  chrome.downloads.onDeterminingFilename.addListener(downloadGuard.handleDeterminingFilename);
+  downloadGuard.onSilentDownloadEvent(notifyDownloadWaiters);
   chrome.downloads.onCreated.addListener((item) => {
+    if (downloadGuard.isSuppressedDownloadId(item.id)) return;
     putDownload(toDownloadInfo(item));
     notifyDownloadWaiters();
   });
   chrome.downloads.onChanged.addListener((delta) => {
+    if (downloadGuard.isSuppressedDownloadId(delta.id)) return;
     chrome.downloads
       .search({ id: delta.id })
       .then(([item]) => {
-        if (item) putDownload(toDownloadInfo(item));
+        if (item && !downloadGuard.isSuppressedDownloadId(item.id)) putDownload(toDownloadInfo(item));
       })
       .catch(() => undefined)
       .finally(notifyDownloadWaiters);
@@ -279,7 +285,9 @@ function toDownloadInfo(item: chrome.downloads.DownloadItem): DownloadInfo {
 }
 
 /** Treats the pattern as a regular expression, or as plain text when it is not a valid one. */
-function filenameMatcher(pattern: string | undefined): (item: chrome.downloads.DownloadItem) => boolean {
+function filenameMatcher(
+  pattern: string | undefined,
+): (item: { filename: string; finalUrl?: string; url: string }) => boolean {
   if (!pattern) return () => true;
   let matches: (text: string) => boolean;
   try {
@@ -292,52 +300,133 @@ function filenameMatcher(pattern: string | undefined): (item: chrome.downloads.D
   return (item) => matches(item.filename.split(/[\\/]/).pop() ?? '') || matches(item.finalUrl || item.url);
 }
 
+async function findCompletedMatchingDownload(
+  since: number,
+  matches: (item: { filename: string; finalUrl?: string; url: string }) => boolean,
+  tabId?: number,
+): Promise<DownloadInfo | undefined> {
+  const silent = downloadGuard.claimCompletedSilentDownload({ since, tabId, matches });
+  if (silent) return silent;
+
+  // When scoped to a specific tab, do not match unattributed browser-wide native downloads.
+  if (tabId !== undefined) return undefined;
+
+  const recent = await chrome.downloads.search({ orderBy: ['-startTime'], limit: 50 });
+  const native = recent.find(
+    (item) =>
+      !downloadGuard.isSuppressedDownloadId(item.id) &&
+      item.state === 'complete' &&
+      Date.parse(item.startTime) >= since &&
+      matches(item),
+  );
+  if (native) {
+    const info = toDownloadInfo(native);
+    putDownload(info);
+    return info;
+  }
+  return undefined;
+}
+
 export async function handleDownloadFile(
   params: Params<'download_file'>,
-  _agent: AgentIdentity,
+  agent: AgentIdentity,
 ): Promise<DownloadInfo> {
   assertNotPaused();
-  const timeoutMs = params.timeoutMs ?? 60_000;
-  const deadline = Date.now() + timeoutMs;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
 
-  let find: () => Promise<chrome.downloads.DownloadItem | undefined>;
-  if (params.url && !params.waitForClick) {
-    const id = await chrome.downloads.download({
+  // 1. Direct URL silent download (bypasses chrome.downloads.download so Save As never prompts).
+  if (params.url && !params.waitForClick && !hasTarget(params)) {
+    return downloadGuard.fetchUrlToBridge({
       url: params.url,
-      ...(params.filename ? { filename: params.filename } : {}),
-      conflictAction: 'uniquify',
-      saveAs: false,
+      tabId: params.tabId,
+      preferredFilename: params.filename,
+      transferId: params.transferId,
+      timeoutMs,
     });
-    find = async () => (await chrome.downloads.search({ id }))[0];
-  } else {
-    const since = params.sinceTimestamp ?? Date.now() - 10_000;
-    const matches = filenameMatcher(params.filenamePattern);
-    find = async () => {
-      const recent = await chrome.downloads.search({ orderBy: ['-startTime'], limit: 50 });
-      return recent.find((item) => Date.parse(item.startTime) >= since && matches(item));
-    };
   }
 
-  for (;;) {
-    const item = await find();
-    if (item && item.state !== 'in_progress') {
-      const info = toDownloadInfo(item);
-      putDownload(info);
-      return info;
+  // 2. Click-target silent download: arm guard & reserve explicit waiter inside withTabLock,
+  //    then release lock immediately after clicking and await completion (supports countdown pages).
+  if (hasTarget(params)) {
+    const { waitPromise } = await interact(params, async (tabId) => {
+      const target = await resolveTarget(tabId, params);
+      const reservation = downloadGuard.registerExplicitWaiter({
+        tabId,
+        transferId: params.transferId,
+        filenamePattern: params.filenamePattern,
+        preferredFilename: params.filename,
+        timeoutMs,
+      });
+      reservation.promise.catch(() => undefined);
+      try {
+        await downloadGuard.armTab(tabId, { deadline: Date.now() + timeoutMs });
+        const dialog = await clickAt(tabId, target, agent, { label: 'Downloading' });
+        if (dialog) {
+          reservation.cancel();
+          throw cdp.dialogError(dialog);
+        }
+      } catch (error) {
+        reservation.cancel();
+        throw error;
+      }
+      return { tabId, waitPromise: reservation.promise };
+    });
+    return waitPromise;
+  }
+
+  // 3. waitForClick / wait-only: check recent completed silent/native downloads first, then wait.
+  const since = params.sinceTimestamp ?? Date.now() - 10_000;
+  const matches = filenameMatcher(params.filenamePattern);
+  const existing = await findCompletedMatchingDownload(since, matches, params.tabId);
+  if (existing) return existing;
+
+  const deadline = Date.now() + timeoutMs;
+  if (params.tabId !== undefined) {
+    await downloadGuard.armTab(params.tabId, { deadline }).catch(() => undefined);
+  }
+
+  const reservation = downloadGuard.registerExplicitWaiter({
+    tabId: params.tabId,
+    transferId: params.transferId,
+    filenamePattern: params.filenamePattern,
+    preferredFilename: params.filename,
+    timeoutMs,
+  });
+
+  // Race explicit silent capture against any non-suppressed download already completing in Chrome/state.
+  let waiterOutcome: { info?: DownloadInfo; error?: Error } | undefined;
+  reservation.promise.then(
+    (info) => {
+      waiterOutcome = { info };
+      notifyDownloadWaiters();
+    },
+    (error) => {
+      waiterOutcome = { error: error instanceof Error ? error : new Error(errorMessage(error)) };
+      notifyDownloadWaiters();
+    },
+  );
+
+  try {
+    for (;;) {
+      assertNotPaused();
+      if (waiterOutcome) {
+        if (waiterOutcome.info) return waiterOutcome.info;
+        throw waiterOutcome.error!;
+      }
+      const found = await findCompletedMatchingDownload(since, matches, params.tabId);
+      if (found) {
+        reservation.cancel();
+        return found;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        reservation.cancel();
+        throw new Error(`No matching download completed within ${timeoutMs}ms`);
+      }
+      await nextDownloadEvent(Math.min(500, remaining));
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      if (!item) throw new Error(`No matching download started within ${timeoutMs}ms`);
-      const flagged = !['safe', 'accepted'].includes(item.danger)
-        ? `; the browser flagged it as "${item.danger}" and may be waiting for the user`
-        : !item.filename
-          ? '; the browser may be waiting on a "Save As" dialog (turn off "Ask where to save each file before downloading" in browser settings, or pass url directly)'
-          : '';
-      throw new Error(
-        `Download ${item.id} is still in progress after ${timeoutMs}ms (${item.bytesReceived} bytes received)${flagged}`,
-      );
-    }
-    await nextDownloadEvent(Math.min(500, remaining));
+  } finally {
+    reservation.cancel();
   }
 }
 
@@ -345,14 +434,32 @@ export async function handleDownloads(params: Params<'downloads'>) {
   if (params.action === 'cancel') {
     if (params.downloadId === undefined) throw new Error('downloads cancel requires downloadId');
     assertNotPaused();
+    if (params.downloadId < 0) {
+      const ok = downloadGuard.cancelSilentDownload(params.downloadId);
+      const record = state.downloads.get(params.downloadId);
+      const clean = record ? stripCaptureId(record) : undefined;
+      return { ok, download: clean };
+    }
     await chrome.downloads.cancel(params.downloadId);
     const [item] = await chrome.downloads.search({ id: params.downloadId });
     return { ok: true, download: item ? toDownloadInfo(item) : undefined };
   }
   const limit = Math.max(1, params.limit ?? 20);
-  const live = (await chrome.downloads.search({ limit, orderBy: ['-startTime'] })).map(toDownloadInfo);
-  const merged = new Map([...state.downloads, ...live.map((info) => [info.id, info] as const)]);
+  const live = (await chrome.downloads.search({ limit, orderBy: ['-startTime'] }))
+    .filter((item) => !downloadGuard.isSuppressedDownloadId(item.id))
+    .map(toDownloadInfo);
+  const merged = new Map<number, DownloadInfo>();
+  for (const [id, info] of state.downloads.entries()) {
+    if (!downloadGuard.isSuppressedDownloadId(id)) merged.set(id, stripCaptureId(info));
+  }
+  for (const info of live) merged.set(info.id, info);
   return [...merged.values()]
     .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime))
     .slice(0, limit);
+}
+
+function stripCaptureId(info: DownloadInfo): DownloadInfo {
+  if (info.captureId === undefined) return info;
+  const { captureId: _ignored, ...rest } = info;
+  return rest;
 }

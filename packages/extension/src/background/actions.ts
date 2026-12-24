@@ -8,6 +8,7 @@ import type {
 } from '@davblu/chrome-shared';
 import * as cdp from './cdp.js';
 import { errorMessage, sleep } from './cdp.js';
+import * as downloadGuard from './download-guard.js';
 import { state } from './state.js';
 
 type Params<K extends keyof ExtensionCommandParamsMap> = ExtensionCommandParamsMap[K];
@@ -72,6 +73,7 @@ function withTabLock<T>(tabId: number, work: () => Promise<T>): Promise<T> {
 export async function interact<T>(
   params: { tabId?: number; focusTab?: boolean },
   work: (tabId: number) => Promise<T>,
+  options?: { armDownloadGuard?: boolean },
 ): Promise<T> {
   assertNotPaused();
   const tabId = await resolveTabId(params.tabId);
@@ -80,6 +82,9 @@ export async function interact<T>(
     if (params.focusTab === true) await focusTab(tabId);
     await cdp.ensureAttached(tabId);
     cdp.assertNoDialog(tabId);
+    if (options?.armDownloadGuard) {
+      await downloadGuard.armTab(tabId).catch(() => undefined);
+    }
     await cdp.keepRendering(tabId);
     return work(tabId);
   });
@@ -328,15 +333,19 @@ function describeElement(target: ResolvedTarget) {
 }
 
 export function handleClick(params: Params<'click'>, agent: AgentIdentity) {
-  return interact(params, async (tabId) => {
-    const target = await resolveTarget(tabId, params);
-    const dialog = await clickAt(tabId, target, agent, {
-      button: params.button,
-      clickCount: params.clickCount,
-      modifiers: params.modifiers,
-    });
-    return { ok: true, tabId, x: target.x, y: target.y, element: describeElement(target), dialog };
-  });
+  return interact(
+    params,
+    async (tabId) => {
+      const target = await resolveTarget(tabId, params);
+      const dialog = await clickAt(tabId, target, agent, {
+        button: params.button,
+        clickCount: params.clickCount,
+        modifiers: params.modifiers,
+      });
+      return { ok: true, tabId, x: target.x, y: target.y, element: describeElement(target), dialog };
+    },
+    { armDownloadGuard: true },
+  );
 }
 
 export function handleHover(params: Params<'hover'>, agent: AgentIdentity) {
@@ -575,18 +584,22 @@ async function focusByClick(tabId: number, target: ResolvedTarget, agent: AgentI
 }
 
 export function handleTypeText(params: Params<'type_text'>, agent: AgentIdentity) {
-  return interact(params, async (tabId) => {
-    // Here `text` is what to type, never a text locator.
-    const { ref, selector, x, y, frameId } = params;
-    const locator: ElementTarget = { ref, selector, x, y, frameId };
-    let target: ResolvedTarget | undefined;
-    if (hasTarget(locator)) {
-      target = await resolveTarget(tabId, locator);
-      await focusByClick(tabId, target, agent);
-    }
-    const { masked, dialog } = await typeFocused(tabId, params, agent, target);
-    return { ok: true, tabId, typedLength: params.text.length, masked, submitted: !!params.submit, dialog };
-  });
+  return interact(
+    params,
+    async (tabId) => {
+      // Here `text` is what to type, never a text locator.
+      const { ref, selector, x, y, frameId } = params;
+      const locator: ElementTarget = { ref, selector, x, y, frameId };
+      let target: ResolvedTarget | undefined;
+      if (hasTarget(locator)) {
+        target = await resolveTarget(tabId, locator);
+        await focusByClick(tabId, target, agent);
+      }
+      const { masked, dialog } = await typeFocused(tabId, params, agent, target);
+      return { ok: true, tabId, typedLength: params.text.length, masked, submitted: !!params.submit, dialog };
+    },
+    { armDownloadGuard: params.submit === true },
+  );
 }
 
 /** Browser accelerators never reach the browser UI through CDP: tell the agent instead of pretending. */
@@ -599,26 +612,30 @@ function browserShortcutNote(key: string, modifiers: readonly Modifier[]): strin
 }
 
 export function handlePressKey(params: Params<'press_key'>, agent: AgentIdentity) {
-  return interact(params, async (tabId) => {
-    const combo = parseCombo(params.key);
-    const modifiers = [...new Set([...combo.modifiers, ...(params.modifiers ?? [])])];
-    const label = [...modifiers, combo.key === ' ' ? 'Space' : combo.key].join('+');
-    showCursor(tabId, {
-      type: 'CURSOR_STATUS',
-      actionLabel: `Pressing ${label}`,
-      agent,
-      settings: state.cursorSettings,
-    });
-    const repeat = Math.min(200, Math.max(1, Math.round(params.repeat ?? 1)));
-    let dialog: DialogInfo | undefined;
-    let pressed = 0;
-    while (pressed < repeat && !dialog) {
-      assertNotPaused();
-      dialog = await pressKey(tabId, combo.key, modifiers);
-      pressed++;
-    }
-    return { ok: true, tabId, key: label, pressed, note: browserShortcutNote(combo.key, modifiers), dialog };
-  });
+  return interact(
+    params,
+    async (tabId) => {
+      const combo = parseCombo(params.key);
+      const modifiers = [...new Set([...combo.modifiers, ...(params.modifiers ?? [])])];
+      const label = [...modifiers, combo.key === ' ' ? 'Space' : combo.key].join('+');
+      showCursor(tabId, {
+        type: 'CURSOR_STATUS',
+        actionLabel: `Pressing ${label}`,
+        agent,
+        settings: state.cursorSettings,
+      });
+      const repeat = Math.min(200, Math.max(1, Math.round(params.repeat ?? 1)));
+      let dialog: DialogInfo | undefined;
+      let pressed = 0;
+      while (pressed < repeat && !dialog) {
+        assertNotPaused();
+        dialog = await pressKey(tabId, combo.key, modifiers);
+        pressed++;
+      }
+      return { ok: true, tabId, key: label, pressed, note: browserShortcutNote(combo.key, modifiers), dialog };
+    },
+    { armDownloadGuard: true },
+  );
 }
 
 // ============================================================================
@@ -876,40 +893,44 @@ const FORM_LABELS: Record<FormAction, string> = {
 };
 
 export function handleFormControl(params: Params<'form_control'>, agent: AgentIdentity) {
-  return interact(params, async (tabId) => {
-    const { ref, selector, frameId, value, label, index, action } = params;
-    if (action === 'fill_form') {
-      if (!params.fields?.length) throw new Error('fill_form requires a non-empty "fields" array');
-      const fields: Array<{ ref?: string; selector?: string; ok: boolean; error?: string }> = [];
-      for (const field of params.fields) {
-        assertNotPaused();
-        const id = { ref: field.ref, selector: field.selector };
-        try {
-          await fillField(tabId, field, agent, frameId);
-          fields.push({ ...id, ok: true });
-        } catch (error) {
-          if (state.paused) throw error;
-          fields.push({ ...id, ok: false, error: errorMessage(error) });
+  return interact(
+    params,
+    async (tabId) => {
+      const { ref, selector, frameId, value, label, index, action } = params;
+      if (action === 'fill_form') {
+        if (!params.fields?.length) throw new Error('fill_form requires a non-empty "fields" array');
+        const fields: Array<{ ref?: string; selector?: string; ok: boolean; error?: string }> = [];
+        for (const field of params.fields) {
+          assertNotPaused();
+          const id = { ref: field.ref, selector: field.selector };
+          try {
+            await fillField(tabId, field, agent, frameId);
+            fields.push({ ...id, ok: true });
+          } catch (error) {
+            if (state.paused) throw error;
+            fields.push({ ...id, ok: false, error: errorMessage(error) });
+          }
         }
+        const failed = fields.filter((field) => !field.ok);
+        if (failed.length === fields.length) {
+          const reasons = failed.map((field) => `${field.ref ?? field.selector}: ${field.error}`).join('; ');
+          throw new Error(`No field could be filled: ${reasons}`);
+        }
+        return { ok: failed.length === 0, tabId, action, filled: fields.length - failed.length, fields };
       }
-      const failed = fields.filter((field) => !field.ok);
-      if (failed.length === fields.length) {
-        const reasons = failed.map((field) => `${field.ref ?? field.selector}: ${field.error}`).join('; ');
-        throw new Error(`No field could be filled: ${reasons}`);
-      }
-      return { ok: failed.length === 0, tabId, action, filled: fields.length - failed.length, fields };
-    }
 
-    const target = await resolveTarget(tabId, { ref, selector, frameId });
-    await moveCursor(tabId, target, agent, FORM_LABELS[action]);
-    assertNotPaused();
-    if (action === 'check' || action === 'uncheck') {
-      const { checked } = await setChecked(tabId, action === 'check', { ref, selector }, target, agent);
-      return { ok: true, tabId, action, checked };
-    }
-    const result = await runFormAction(tabId, action, { ref, selector, value, label, index }, target);
-    return { ok: true, tabId, action, value: result.value };
-  });
+      const target = await resolveTarget(tabId, { ref, selector, frameId });
+      await moveCursor(tabId, target, agent, FORM_LABELS[action]);
+      assertNotPaused();
+      if (action === 'check' || action === 'uncheck') {
+        const { checked } = await setChecked(tabId, action === 'check', { ref, selector }, target, agent);
+        return { ok: true, tabId, action, checked };
+      }
+      const result = await runFormAction(tabId, action, { ref, selector, value, label, index }, target);
+      return { ok: true, tabId, action, value: result.value };
+    },
+    { armDownloadGuard: true },
+  );
 }
 
 // ============================================================================

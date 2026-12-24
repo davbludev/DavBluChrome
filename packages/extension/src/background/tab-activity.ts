@@ -1,6 +1,6 @@
 import { DEFAULT_CURSOR_IDLE_TIMEOUT_MS } from '@davblu/chrome-shared';
-import type { AgentIdentity, ContentMessage, ExtensionCommandName } from '@davblu/chrome-shared';
-import { resolveTabId } from './actions.js';
+import type { AgentIdentity, ContentMessage, ElementTarget, ExtensionCommandName } from '@davblu/chrome-shared';
+import { hasTarget, resolveTabId } from './actions.js';
 import * as cdp from './cdp.js';
 import { state } from './state.js';
 
@@ -22,11 +22,12 @@ export function commandActivityLabel(
   switch (command) {
     case 'list_tabs':
     case 'downloads':
-    case 'download_file':
     case 'get_status':
     case 'set_paused':
     case 'set_cursor_settings':
       return undefined;
+    case 'download_file':
+      return hasTarget(params as ElementTarget) || typeof params.tabId === 'number' ? 'Downloading' : undefined;
     case 'manage_tab': {
       switch (params.action) {
         case 'open':

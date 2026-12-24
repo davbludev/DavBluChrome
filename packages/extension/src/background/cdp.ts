@@ -54,6 +54,89 @@ const lastNetworkActivity = new Map<number, number>();
 const renderTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const networkMeta = new WeakMap<NetworkEntry, { startedAt: number; sessionId?: string }>();
 
+const sessionForgottenListeners = new Set<(tabId: number, terminal: boolean) => void>();
+const fetchPausedListeners = new Set<(tabId: number, sessionId: string | undefined, params: any) => void>();
+const runtimeBindingListeners = new Set<(tabId: number, sessionId: string | undefined, params: any) => void>();
+const contextCreatedListeners = new Set<(tabId: number, sessionId: string | undefined, params: any) => void>();
+const contextDestroyedListeners = new Set<(tabId: number, sessionId: string | undefined, contextId: number) => void>();
+const contextsClearedListeners = new Set<(tabId: number, sessionId: string | undefined) => void>();
+const childFrameListeners = new Set<(tabId: number, frameId: string, sessionId: string) => void>();
+const childFrameDetachedListeners = new Set<(tabId: number, sessionId: string) => void>();
+const networkRequestListeners = new Set<(tabId: number, url: string, resourceType?: string) => void>();
+
+export function onSessionForgotten(listener: (tabId: number, terminal: boolean) => void): () => void {
+  sessionForgottenListeners.add(listener);
+  return () => sessionForgottenListeners.delete(listener);
+}
+
+export function onFetchRequestPaused(
+  listener: (tabId: number, sessionId: string | undefined, params: any) => void,
+): () => void {
+  fetchPausedListeners.add(listener);
+  return () => fetchPausedListeners.delete(listener);
+}
+
+export function onRuntimeBindingCalled(
+  listener: (tabId: number, sessionId: string | undefined, params: any) => void,
+): () => void {
+  runtimeBindingListeners.add(listener);
+  return () => runtimeBindingListeners.delete(listener);
+}
+
+export function onExecutionContextCreated(
+  listener: (tabId: number, sessionId: string | undefined, params: any) => void,
+): () => void {
+  contextCreatedListeners.add(listener);
+  return () => contextCreatedListeners.delete(listener);
+}
+
+export function onExecutionContextDestroyed(
+  listener: (tabId: number, sessionId: string | undefined, contextId: number) => void,
+): () => void {
+  contextDestroyedListeners.add(listener);
+  return () => contextDestroyedListeners.delete(listener);
+}
+
+export function onExecutionContextsCleared(
+  listener: (tabId: number, sessionId: string | undefined) => void,
+): () => void {
+  contextsClearedListeners.add(listener);
+  return () => contextsClearedListeners.delete(listener);
+}
+
+export function onChildFrameAttached(
+  listener: (tabId: number, frameId: string, sessionId: string) => void,
+): () => void {
+  childFrameListeners.add(listener);
+  return () => childFrameListeners.delete(listener);
+}
+
+export function onChildFrameDetached(
+  listener: (tabId: number, sessionId: string) => void,
+): () => void {
+  childFrameDetachedListeners.add(listener);
+  return () => childFrameDetachedListeners.delete(listener);
+}
+
+export function onNetworkRequest(listener: (tabId: number, url: string, resourceType?: string) => void): () => void {
+  networkRequestListeners.add(listener);
+  return () => networkRequestListeners.delete(listener);
+}
+
+export function getFrameSessions(tabId: number): string[] {
+  return [...(frameSessions.get(tabId)?.values() ?? [])];
+}
+
+export function getMainContexts(
+  tabId: number,
+): Array<{ frameId: string; contextId: number; sessionId?: string }> {
+  return [...(mainContexts.get(tabId)?.entries() ?? [])].map(([frameId, ctx]) => ({
+    frameId,
+    contextId: ctx.contextId,
+    sessionId: ctx.sessionId,
+  }));
+}
+
 function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
   let value = map.get(key);
   if (value === undefined) map.set(key, (value = create()));
@@ -61,7 +144,7 @@ function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
 }
 
 /** Drops everything tied to a debugger session. Captured logs and requests are kept. */
-function forgetSession(tabId: number): void {
+function forgetSession(tabId: number, terminal = true): void {
   attachedTabs.delete(tabId);
   mainContexts.delete(tabId);
   frameSessions.delete(tabId);
@@ -70,6 +153,13 @@ function forgetSession(tabId: number): void {
   clearTimeout(renderTimers.get(tabId));
   renderTimers.delete(tabId);
   state.dialogs.delete(tabId);
+  for (const listener of [...sessionForgottenListeners]) {
+    try {
+      listener(tabId, terminal);
+    } catch (error) {
+      console.warn('[davblu] onSessionForgotten listener failed', error);
+    }
+  }
 }
 
 /** Called when a tab is closed for good. */
@@ -180,6 +270,25 @@ function rawSend(
   return chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, params ?? {});
 }
 
+/** Sends a CDP command directly without auto-attaching or reattaching on error. */
+export async function sendRaw<T = any>(
+  tabId: number,
+  method: string,
+  params?: Record<string, unknown>,
+  sessionId?: string,
+  timeoutMs = DEFAULT_SEND_TIMEOUT_MS,
+): Promise<T> {
+  try {
+    return (await withTimeout(
+      rawSend(tabId, method, params, sessionId),
+      timeoutMs,
+      `timed out after ${timeoutMs}ms`,
+    )) as T;
+  } catch (error) {
+    throw toCdpError(error, method);
+  }
+}
+
 export interface SendOptions {
   /** Child session of an out-of-process iframe. */
   sessionId?: string;
@@ -205,7 +314,7 @@ export async function send<T = any>(
   } catch (error) {
     // The session vanished before the command was accepted, so retrying cannot run it twice.
     if (/debugger is not attached/i.test(errorMessage(error)) && !options.sessionId) {
-      forgetSession(tabId);
+      forgetSession(tabId, false);
       await ensureAttached(tabId);
       try {
         return (await attempt()) as T;
@@ -343,6 +452,9 @@ function handleEvent(tabId: number, sessionId: string | undefined, method: strin
     case 'Runtime.exceptionThrown':
       onException(tabId, p);
       break;
+    case 'Runtime.bindingCalled':
+      for (const listener of [...runtimeBindingListeners]) listener(tabId, sessionId, p);
+      break;
     case 'Runtime.executionContextCreated': {
       const aux = p.context?.auxData;
       if (aux?.isDefault && aux.frameId) {
@@ -351,13 +463,19 @@ function handleEvent(tabId: number, sessionId: string | undefined, method: strin
           sessionId,
         });
       }
+      for (const listener of [...contextCreatedListeners]) listener(tabId, sessionId, p);
       break;
     }
     case 'Runtime.executionContextDestroyed':
       dropContexts(tabId, (c) => c.sessionId === sessionId && c.contextId === p.executionContextId);
+      for (const listener of [...contextDestroyedListeners]) listener(tabId, sessionId, p.executionContextId);
       break;
     case 'Runtime.executionContextsCleared':
       dropContexts(tabId, (c) => c.sessionId === sessionId);
+      for (const listener of [...contextsClearedListeners]) listener(tabId, sessionId);
+      break;
+    case 'Fetch.requestPaused':
+      for (const listener of [...fetchPausedListeners]) listener(tabId, sessionId, p);
       break;
 
     case 'Target.attachedToTarget':
@@ -367,6 +485,9 @@ function handleEvent(tabId: number, sessionId: string | undefined, method: strin
       const sessions = frameSessions.get(tabId);
       for (const [frameId, id] of sessions ?? []) if (id === p.sessionId) sessions!.delete(frameId);
       dropContexts(tabId, (c) => c.sessionId === p.sessionId);
+      if (typeof p.sessionId === 'string') {
+        for (const listener of [...childFrameDetachedListeners]) listener(tabId, p.sessionId);
+      }
       break;
     }
 
@@ -431,6 +552,13 @@ function onChildFrame(tabId: number, frameId: string, sessionId: string): void {
   const setups = getOrCreate(childSetups, tabId, () => new Set());
   const setup = enableDomains(tabId, sessionId).finally(() => setups.delete(setup));
   setups.add(setup);
+  for (const listener of [...childFrameListeners]) {
+    try {
+      listener(tabId, frameId, sessionId);
+    } catch (error) {
+      console.warn('[davblu] onChildFrameAttached listener failed', error);
+    }
+  }
 }
 
 function onDialogOpening(tabId: number, p: any): void {
@@ -596,6 +724,7 @@ function onRequest(tabId: number, sessionId: string | undefined, p: any): void {
   };
   networkMeta.set(entry, { startedAt: p.timestamp, sessionId });
   putNetworkEntry(tabId, entry);
+  for (const listener of [...networkRequestListeners]) listener(tabId, entry.url, entry.resourceType);
 }
 
 function updateRequest(tabId: number, requestId: string, update: (entry: NetworkEntry) => void): void {

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -6,7 +6,9 @@ import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
   AGENT_COLORS,
   DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TIMEOUT_MS,
   DEFAULT_HOST,
+  EXTENSION_ID,
   HEARTBEAT_INTERVAL_MS,
   PROTOCOL_VERSION,
   type AgentIdentity,
@@ -19,6 +21,11 @@ import {
   type HubToExtensionMessage,
 } from '@davblu/chrome-shared';
 import { isValidToken, loadOrCreateConfig } from './auth.js';
+import {
+  DownloadStore,
+  DownloadStoreError,
+  type DownloadStoreOptions,
+} from './download-store.js';
 import {
   finalizeDownload,
   readFilesForDrop,
@@ -74,8 +81,10 @@ export interface BridgeHubOptions {
   config?: BridgeConfig;
   /** Handles requests other than `/health`; resolve `false` to have the hub answer 404. */
   onHttpRequest?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
-  /** TEST ONLY: accept `/extension` connections from any origin. */
+  /** TEST ONLY: accept `/extension` connections from any origin (and any `chrome-extension://` for `/downloads/*`). */
   allowTestOrigin?: boolean;
+  /** Optional download store overrides (primarily for testing caps/TTLs). */
+  downloadStoreOptions?: DownloadStoreOptions;
 }
 
 export interface InvokeOptions<K extends ExtensionCommandName = ExtensionCommandName> {
@@ -95,6 +104,7 @@ interface PendingCommand {
 export interface ExtensionConn {
   socket: WebSocket;
   info: BrowserInfo;
+  uploadToken: string;
   pending: Map<string, PendingCommand>;
   /** Last real activity. Unlike `info.lastSeenAt`, heartbeats do not count. */
   lastActivityAt: number;
@@ -105,9 +115,18 @@ export interface ExtensionConn {
  * Effective timeout for a command. Commands that wait inside the page carry their
  * own `params.timeoutMs`, so the transport must outlast it.
  */
-export function resolveCommandTimeout(params: Record<string, unknown>, timeoutMs?: number): number {
+export function resolveCommandTimeout(
+  params: Record<string, unknown>,
+  timeoutMs?: number,
+  command?: ExtensionCommandName,
+): number {
   if (timeoutMs !== undefined) return Math.min(timeoutMs, MAX_TIMER_MS);
-  const inner = typeof params.timeoutMs === 'number' ? params.timeoutMs : 0;
+  const inner =
+    typeof params.timeoutMs === 'number'
+      ? params.timeoutMs
+      : command === 'download_file'
+        ? DEFAULT_DOWNLOAD_TIMEOUT_MS
+        : 0;
   return Math.min(
     Math.max(DEFAULT_COMMAND_TIMEOUT_MS, inner + COMMAND_TIMEOUT_MARGIN_MS),
     MAX_TIMER_MS,
@@ -125,6 +144,7 @@ export class BridgeHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
   private readonly extensions = new Map<string, ExtensionConn>();
   private readonly clients = new Map<WebSocket, AgentIdentity>();
+  private readonly downloadStore: DownloadStore;
 
   private heartbeat?: NodeJS.Timeout;
   private startedAt = 0;
@@ -136,6 +156,7 @@ export class BridgeHub {
     this.requestedPort = options.port ?? this.config.port;
     this.onHttpRequest = options.onHttpRequest;
     this.allowTestOrigin = options.allowTestOrigin ?? false;
+    this.downloadStore = new DownloadStore(options.downloadStoreOptions);
 
     this.server = http.createServer((req, res) => {
       this.handleHttpRequest(req, res).catch((error: unknown) => {
@@ -174,7 +195,10 @@ export class BridgeHub {
 
   async stop(): Promise<void> {
     clearInterval(this.heartbeat);
-    if (!this.server.listening) return;
+    if (!this.server.listening) {
+      await this.downloadStore.dispose();
+      return;
+    }
 
     const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));
     for (const socket of this.wss.clients) socket.close(1001, 'Server shutting down');
@@ -184,6 +208,7 @@ export class BridgeHub {
     }, STOP_GRACE_MS);
     await closed;
     clearTimeout(forceClose);
+    await this.downloadStore.dispose();
   }
 
   /** The bound port while running, otherwise the requested one. */
@@ -244,25 +269,76 @@ export class BridgeHub {
 
       case 'download_file': {
         const destPath = takeOptionalPath(params, 'destPath');
-        const move = params.move === true;
+        const move = typeof params.move === 'boolean' ? params.move : undefined;
         delete params.move;
-        const result = await send();
-        if (!destPath) return result;
 
+        const conn = this.resolveBrowser(options.browserId);
+        const preferredFilename =
+          typeof params.filename === 'string' && params.filename.trim() !== ''
+            ? params.filename
+            : undefined;
+        const transfer = this.downloadStore.createTransfer({
+          browserId: conn.info.browserId,
+          destPath,
+          preferredFilename,
+        });
+        params.transferId = transfer.id;
+
+        let result: unknown;
+        try {
+          result = await this.sendCommandTo(conn, { ...options, params });
+        } catch (error) {
+          await this.downloadStore.abortTransfer(transfer.id);
+          throw error;
+        }
+
+        const completed = this.downloadStore.takeCompletedTransfer(transfer.id);
         const download = asRecord(result);
+        const { captureId, ...cleanDownload } = download;
+
+        if (completed) {
+          return {
+            ...cleanDownload,
+            filename: completed.savedPath,
+            savedPath: completed.savedPath,
+          };
+        }
+
+        await this.downloadStore.abortTransfer(transfer.id);
+
+        if (!destPath) {
+          return captureId !== undefined ? cleanDownload : result;
+        }
+
         if (download.state !== undefined && download.state !== 'complete') {
           const reason = download.error ? `, ${String(download.error)}` : '';
           throw new BridgeError(
             `Download did not complete (${String(download.state)}${reason}), so nothing was saved to ${destPath}`,
           );
         }
+
+        if (typeof captureId === 'string' && captureId) {
+          const shouldMove = move !== false;
+          const savedPath = await this.downloadStore.consumeProactiveCapture(
+            captureId,
+            conn.info.browserId,
+            destPath,
+            shouldMove,
+          );
+          return {
+            ...cleanDownload,
+            ...(shouldMove ? { filename: savedPath } : {}),
+            savedPath,
+          };
+        }
+
         if (typeof download.filename !== 'string' || !download.filename) {
           throw new BridgeError(
             `The browser did not report a downloaded file, so nothing was saved to ${destPath}`,
           );
         }
-        const savedPath = await finalizeDownload(download.filename, destPath, move);
-        return { ...download, savedPath };
+        const savedPath = await finalizeDownload(download.filename, destPath, move === true);
+        return { ...cleanDownload, savedPath };
       }
 
       case 'screenshot':
@@ -284,9 +360,13 @@ export class BridgeHub {
   }
 
   private sendCommand(options: InvokeOptions): Promise<unknown> {
-    const { command, params } = options;
     const conn = this.resolveBrowser(options.browserId);
-    const timeoutMs = resolveCommandTimeout(params, options.timeoutMs);
+    return this.sendCommandTo(conn, options);
+  }
+
+  private sendCommandTo(conn: ExtensionConn, options: InvokeOptions): Promise<unknown> {
+    const { command, params } = options;
+    const timeoutMs = resolveCommandTimeout(params, options.timeoutMs, command);
     const id = randomUUID();
     conn.lastActivityAt = Date.now();
 
@@ -315,7 +395,12 @@ export class BridgeHub {
       sendJson(res, 403, { error: 'Forbidden' });
       return;
     }
-    if (req.method === 'GET' && getPathname(req) === '/health') {
+    const pathname = getPathname(req);
+    if (pathname === '/downloads' || pathname.startsWith('/downloads/')) {
+      await this.handleDownloadHttpRequest(req, res, pathname);
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/health') {
       const health: HealthInfo = {
         status: 'ok',
         version: SERVER_VERSION,
@@ -329,6 +414,179 @@ export class BridgeHub {
     }
     const handled = this.onHttpRequest ? await this.onHttpRequest(req, res) : false;
     if (!handled && !res.headersSent) sendJson(res, 404, { error: 'Not found' });
+  }
+
+  /**
+   * Strict extension-only HTTP upload endpoints for silent downloads:
+   * - POST /downloads/transfers/:id
+   * - POST /downloads/transfers/:id/chunk
+   * - POST /downloads/transfers/:id/finish
+   * - POST /downloads/transfers/:id/abort
+   * - POST /downloads/capture (single-shot, or X-DavBlu-Chunked: 1 to init chunked session)
+   * - POST /downloads/capture/:captureId/chunk
+   * - POST /downloads/capture/:captureId/finish
+   * - POST /downloads/capture/:captureId/abort
+   */
+  private async handleDownloadHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+  ): Promise<void> {
+    if (!this.isAllowedDownloadOrigin(req.headers.origin)) {
+      sendJsonAndClose(res, req, 403, { ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    const conn = this.authenticateUploadRequest(req);
+    if (!conn) {
+      sendJsonAndClose(res, req, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendJsonAndClose(res, req, 405, { ok: false, error: 'Method not allowed' });
+      return;
+    }
+
+    const segments = pathname.split('/').filter(Boolean);
+    const browserId = conn.info.browserId;
+
+    try {
+      // /downloads/transfers/:id[/(chunk|finish|abort)]
+      if (segments[1] === 'transfers' && segments[2]) {
+        const transferId = segments[2];
+        if (segments.length === 3) {
+          const completed = await this.downloadStore.handleTransferSingleShot(
+            transferId,
+            browserId,
+            req,
+            { destroyOnOverflow: false },
+          );
+          sendJson(res, 200, { ok: true, ...completed });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === 'chunk') {
+          const chunkResult = await this.downloadStore.handleTransferChunk(
+            transferId,
+            browserId,
+            req,
+            { destroyOnOverflow: false },
+          );
+          sendJson(res, 200, { ok: true, ...chunkResult });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === 'finish') {
+          req.resume();
+          const completed = await this.downloadStore.handleTransferFinish(
+            transferId,
+            browserId,
+            req,
+          );
+          sendJson(res, 200, { ok: true, ...completed });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === 'abort') {
+          req.resume();
+          await this.downloadStore.handleTransferAbort(transferId, browserId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // /downloads/capture[/:captureId/(chunk|finish|abort)]
+      if (segments[1] === 'capture') {
+        if (segments.length === 2) {
+          const chunkedHeader = req.headers['x-davblu-chunked'];
+          const isChunked =
+            typeof chunkedHeader === 'string' &&
+            (chunkedHeader === '1' || chunkedHeader.toLowerCase() === 'true');
+          if (isChunked) {
+            req.resume();
+            const init = this.downloadStore.initCaptureChunked(browserId, req);
+            sendJson(res, 200, { ok: true, ...init });
+            return;
+          }
+          const completed = await this.downloadStore.handleCaptureSingleShot(browserId, req, {
+            destroyOnOverflow: false,
+          });
+          sendJson(res, 200, { ok: true, ...completed });
+          return;
+        }
+        if (segments.length === 4 && segments[2]) {
+          const captureId = segments[2];
+          if (segments[3] === 'chunk') {
+            const chunkResult = await this.downloadStore.handleCaptureChunk(
+              captureId,
+              browserId,
+              req,
+              { destroyOnOverflow: false },
+            );
+            sendJson(res, 200, { ok: true, ...chunkResult });
+            return;
+          }
+          if (segments[3] === 'finish') {
+            req.resume();
+            const completed = await this.downloadStore.handleCaptureFinish(
+              captureId,
+              browserId,
+              req,
+            );
+            sendJson(res, 200, { ok: true, ...completed });
+            return;
+          }
+          if (segments[3] === 'abort') {
+            req.resume();
+            await this.downloadStore.handleCaptureAbort(captureId, browserId);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+        }
+      }
+
+      req.resume();
+      sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (error) {
+      if (error instanceof DownloadStoreError) {
+        if (error.statusCode === 413) {
+          sendJsonAndClose(res, req, 413, {
+            ok: false,
+            error: error.message,
+            code: error.code,
+          });
+          return;
+        }
+        if (!req.readableEnded && !req.destroyed) req.resume();
+        sendJson(res, error.statusCode, {
+          ok: false,
+          error: error.message,
+          code: error.code,
+        });
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private isAllowedDownloadOrigin(origin: string | undefined): boolean {
+    if (typeof origin !== 'string') return false;
+    if (origin === `chrome-extension://${EXTENSION_ID}`) return true;
+    return (
+      this.allowTestOrigin &&
+      origin.startsWith('chrome-extension://') &&
+      origin.length > 'chrome-extension://'.length
+    );
+  }
+
+  private authenticateUploadRequest(req: IncomingMessage): ExtensionConn | undefined {
+    const rawToken = req.headers['x-davblu-upload-token'];
+    if (typeof rawToken !== 'string' || rawToken.length === 0) return undefined;
+    if (countRawHeader(req.rawHeaders, 'x-davblu-upload-token') !== 1) return undefined;
+
+    let matched: ExtensionConn | undefined;
+    for (const conn of this.extensions.values()) {
+      if (isValidToken(rawToken, conn.uploadToken)) {
+        matched = conn;
+      }
+    }
+    return matched;
   }
 
   /**
@@ -395,6 +653,7 @@ export class BridgeHub {
       // A reconnect may already have replaced this entry.
       if (this.extensions.get(conn.info.browserId) === conn) {
         this.extensions.delete(conn.info.browserId);
+        void this.downloadStore.abortForBrowser(conn.info.browserId);
       }
       rejectPending(conn);
     });
@@ -416,6 +675,7 @@ export class BridgeHub {
         lastSeenAt: now,
         paused: hello.paused,
       },
+      uploadToken: randomBytes(32).toString('hex'),
       pending: new Map(),
       lastActivityAt: now,
       missedPings: 0,
@@ -424,6 +684,7 @@ export class BridgeHub {
     this.extensions.set(hello.browserId, conn);
     if (previous) {
       rejectPending(previous);
+      void this.downloadStore.abortForBrowser(hello.browserId);
       previous.socket.close(CLOSE_REPLACED, 'Replaced by a newer connection');
     }
     sendToExtension(socket, {
@@ -431,6 +692,7 @@ export class BridgeHub {
       protocolVersion: PROTOCOL_VERSION,
       serverVersion: SERVER_VERSION,
       browserId: hello.browserId,
+      uploadToken: conn.uploadToken,
     });
     return conn;
   }
@@ -571,6 +833,29 @@ function getPathname(req: IncomingMessage): string {
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
+}
+
+function sendJsonAndClose(
+  res: ServerResponse,
+  req: IncomingMessage,
+  status: number,
+  body: unknown,
+): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    Connection: 'close',
+  });
+  res.end(JSON.stringify(body), () => {
+    if (!req.destroyed) req.destroy();
+  });
+}
+
+function countRawHeader(rawHeaders: string[], nameLower: string): number {
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i]?.toLowerCase() === nameLower) count += 1;
+  }
+  return count;
 }
 
 function rejectUpgrade(socket: Duplex, status: 403 | 404): void {

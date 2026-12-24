@@ -185,14 +185,16 @@ export interface ExtensionCommandParamsMap {
     mode?: 'auto' | 'input' | 'chooser' | 'drop';
     dropFiles?: DropFilePayload[];
   };
-  download_file: {
+  download_file: ElementTarget & {
     tabId?: number;
     url?: string;
     filename?: string;
     waitForClick?: boolean;
     sinceTimestamp?: number;
     filenamePattern?: string;
+    focusTab?: boolean;
     timeoutMs?: number;
+    transferId?: string;
   };
   downloads: {
     action: 'list' | 'cancel';
@@ -319,6 +321,7 @@ export type HubToExtensionMessage =
       protocolVersion: number;
       serverVersion: string;
       browserId: string;
+      uploadToken?: string;
     }
   | {
       type: 'ping';

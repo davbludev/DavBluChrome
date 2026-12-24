@@ -8,6 +8,7 @@ import type {
 } from '@davblu/chrome-shared';
 import { askOffscreen } from './browser.js';
 import { errorMessage } from './cdp.js';
+import * as downloadGuard from './download-guard.js';
 import { isValidPort, loadSettings, saveSettings, state } from './state.js';
 
 export type CommandDispatcher = (
@@ -142,6 +143,8 @@ function onClosed(closed: WebSocket): void {
   if (socket !== closed) return;
   socket = undefined;
   welcomed = false;
+  state.uploadToken = '';
+  downloadGuard.disarmAll(new Error('Disconnected from bridge server'));
   clearTimeout(connectTimer);
   scheduleReconnect();
 }
@@ -162,6 +165,8 @@ export function reconnect(): void {
   const previous = socket;
   socket = undefined;
   welcomed = false;
+  state.uploadToken = '';
+  downloadGuard.disarmAll(new Error('Reconnecting to bridge server'));
   attempts = 0;
   clearTimeout(connectTimer);
   previous?.close();
@@ -180,6 +185,7 @@ async function onMessage(source: WebSocket, data: unknown): Promise<void> {
     case 'welcome':
       clearTimeout(connectTimer);
       welcomed = true;
+      state.uploadToken = message.uploadToken ?? '';
       attempts = 0;
       state.lastError = undefined;
       await broadcastStateUpdate();

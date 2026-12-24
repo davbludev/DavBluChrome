@@ -128,6 +128,8 @@ export interface DownloadInfo {
   startTime: string;
   endTime?: string;
   savedPath?: string;
+  captureId?: string;
+  capturedSilently?: boolean;
 }
 
 export interface ConsoleEntry {

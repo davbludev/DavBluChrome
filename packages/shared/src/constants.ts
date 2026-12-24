@@ -16,8 +16,14 @@ export const EXTENSION_PUBLIC_KEY =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzDlVQPhRGA3FxBtVhQb/hfWT8qSqLPdxvD+1i0muk2Qb5vyU2y3YdOoE24ABhG43XahsnSx6W0+c/gisLWtzrNsDSsHgro3XwjD2s0MK7DgbeXwoMpKcozZDrWzLQ6YnWe1vERwBYQ4Dg6n515Ry9VoNO6MckNb1+huolhuFFEe6UEbxqxoHFPrGBA3MiLjr3UHbdrj9w9wVXXo+snihcJvebWU8c749SlS5C+MWnKykvhsWOmAlfHFTSzf0SQcKTDj9Uv9AGzHNt+ElteGT6D+acwP9e7dXl4metWagPKgY3Nn18kC5tjvo2ZvYf3/FWYM0BsRvNJK5NO9CICsjIQIDAQAB';
 
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 18_000;
 export const DEFAULT_CURSOR_IDLE_TIMEOUT_MS = 8_000;
+export const DOWNLOAD_GUARD_IDLE_MS = 30_000;
+export const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB cumulative transfer cap
+export const MAX_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB per-HTTP-chunk cap
+export const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB extension read/upload slice
+export const MAX_IN_PAGE_CAPTURE_BYTES = 256 * 1024 * 1024; // 256 MiB cap for in-page Blob / showSaveFilePicker staging
 export const TAB_TITLE_ACTIVE_PREFIX = '✦\u200B ';
 export const TAB_TITLE_PAUSED_PREFIX = '⏸\u200B ';
 const TAB_TITLE_INDICATOR_RE = /^(?:[✦⏸]\u200B\s*)+/;

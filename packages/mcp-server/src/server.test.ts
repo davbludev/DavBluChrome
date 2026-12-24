@@ -44,6 +44,7 @@ const EXTENSION_RESULTS: Record<string, unknown> = {
   print_pdf: { tabId: 7, dataBase64: PDF_BASE64 },
   click: { ok: true },
   upload_file: { uploaded: 1 },
+  download_file: { id: -1, url: 'https://example.com/report.pdf', filename: 'report.pdf', state: 'complete' },
   console_logs: [{ id: 1, timestamp: 1, level: 'error', text: 'boom' }],
   clipboard: { text: 'copied' },
 };
@@ -165,6 +166,13 @@ describe('tool registration', () => {
       ['cookies', { action: 'set', name: 'a' }],
       ['drag_and_drop', { source: { ref: '@e1' }, target: {} }],
       ['form_control', { action: 'fill_form' }],
+      ['download_file', { x: 10 }],
+      ['download_file', { y: 20 }],
+      ['download_file', { url: 'https://example.com/a.zip', ref: '@e1' }],
+      ['download_file', { url: 'https://example.com/a.zip', selector: 'a.dl' }],
+      ['download_file', { url: 'https://example.com/a.zip', text: 'Download' }],
+      ['download_file', { url: 'https://example.com/a.zip', x: 10, y: 20 }],
+      ['download_file', { url: 'https://example.com/a.zip', move: true }],
     ];
     for (const [name, args] of invalid) {
       expect((await call(client, name, args)).isError, `${name} ${JSON.stringify(args)}`).toBe(true);
@@ -185,6 +193,38 @@ describe('tool registration', () => {
 
     await call(client, 'type_text', { text: 'x'.repeat(1000), delayMs: 100 });
     expect(invoke.mock.lastCall?.[2].timeoutMs).toBeGreaterThan(100_000);
+  });
+
+  it('forwards download_file click targets and applies the 60s default timeout', async () => {
+    const invoke = vi.fn().mockResolvedValue({ state: 'complete' });
+    const client = await connectInMemory({ listBrowsers: async () => [], invoke });
+
+    await call(client, 'download_file', {
+      browserId: 'b',
+      tabId: 7,
+      ref: '@e4',
+      frameId: 'f1',
+      focusTab: true,
+    });
+    expect(invoke).toHaveBeenLastCalledWith(
+      'download_file',
+      { tabId: 7, ref: '@e4', frameId: 'f1', focusTab: true },
+      { browserId: 'b', timeoutMs: 65_000 },
+    );
+
+    await call(client, 'download_file', { tabId: 7, selector: 'a.dl', timeoutMs: 120_000 });
+    expect(invoke).toHaveBeenLastCalledWith(
+      'download_file',
+      { tabId: 7, selector: 'a.dl', timeoutMs: 120_000 },
+      { browserId: undefined, timeoutMs: 125_000 },
+    );
+
+    await call(client, 'download_file', { tabId: 7, x: 12, y: 34 });
+    expect(invoke).toHaveBeenLastCalledWith(
+      'download_file',
+      { tabId: 7, x: 12, y: 34 },
+      { browserId: undefined, timeoutMs: 65_000 },
+    );
   });
 });
 
@@ -268,6 +308,31 @@ describe('unified server', () => {
     const relative = await call(client, 'upload_file', { paths: ['hello.txt'], ref: '@e1' });
     expect(textOf(relative)).toContain('must be absolute');
     expect(commands).toHaveLength(sent);
+  });
+
+  it('dispatches download_file with click targets end to end over Streamable HTTP', async () => {
+    const { port } = await startServer();
+    await connectExtension(port);
+    const { client } = await connectHttpClient(port);
+
+    const byRef = await call(client, 'download_file', {
+      tabId: 7,
+      ref: '@e1',
+      frameId: 'frame-2',
+      focusTab: false,
+    });
+    expect(byRef.isError).toBeFalsy();
+    expect(commands.at(-1)).toMatchObject({
+      command: 'download_file',
+      params: { tabId: 7, ref: '@e1', frameId: 'frame-2', focusTab: false },
+    });
+
+    const byCoords = await call(client, 'download_file', { tabId: 7, x: 42, y: 84 });
+    expect(byCoords.isError).toBeFalsy();
+    expect(commands.at(-1)).toMatchObject({
+      command: 'download_file',
+      params: { tabId: 7, x: 42, y: 84 },
+    });
   });
 
   it('gives concurrent sessions distinct identities and releases them on close', async () => {
