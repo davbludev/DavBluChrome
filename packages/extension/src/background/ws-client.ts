@@ -9,6 +9,7 @@ import type {
 import { askOffscreen } from './browser.js';
 import { errorMessage } from './cdp.js';
 import * as downloadGuard from './download-guard.js';
+import { reloadIfOutdated } from './self-reload.js';
 import { isValidPort, loadSettings, saveSettings, state } from './state.js';
 
 export type CommandDispatcher = (
@@ -189,6 +190,8 @@ async function onMessage(source: WebSocket, data: unknown): Promise<void> {
       attempts = 0;
       state.lastError = undefined;
       await broadcastStateUpdate();
+      // An update restarts the server after the build, so a new connection is when dist/ may have changed.
+      await reloadIfOutdated();
       break;
     case 'ping':
       send({ type: 'pong', timestamp: message.timestamp, ...(await describeBrowser()) }, source);

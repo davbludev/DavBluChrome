@@ -1,4 +1,5 @@
-import { cp, mkdir, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync, watch } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,8 @@ import * as esbuild from 'esbuild';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, 'dist');
 const watchMode = process.argv.includes('--watch');
+/** Lets the running extension notice that dist/ was rebuilt (see src/background/self-reload.ts). */
+const buildId = randomUUID();
 
 const entries = [
   { in: 'src/background/index.ts', out: 'background.js', format: 'esm' },
@@ -49,6 +52,7 @@ function buildOptions(entry) {
     target: 'chrome120',
     // Bundle the shared package from source, so dist/ of shared need not exist or be fresh.
     alias: { '@davblu/chrome-shared': path.join(root, '../shared/src/index.ts') },
+    define: { __BUILD_ID__: JSON.stringify(buildId) },
     sourcemap: watchMode ? 'inline' : false,
     charset: 'utf8',
     legalComments: 'none',
@@ -87,5 +91,7 @@ if (watchMode) {
   console.log('Watching for changes...');
 } else {
   await Promise.all(entries.map((entry) => esbuild.build(buildOptions(entry))));
+  // Last, so that the extension never reloads into a half-written dist/.
+  await writeFile(path.join(dist, 'build-id.txt'), buildId);
   console.log(`Built extension -> ${path.relative(process.cwd(), dist) || dist}`);
 }

@@ -39,6 +39,8 @@ pnpm build
    ```
 4. *(Recommended for local file path uploads)* Click **Details** on the DavBluChrome card and enable **Allow access to file URLs**.
 
+After a later `pnpm build`, restart the server: the extension notices the new build when it reconnects and reloads itself. This needs Developer mode to stay on. A version installed before this feature needs one manual **Reload** first.
+
 The extension uses a fixed public key in `manifest.json`, so its Extension ID is always `noofacbfffgfhplmcggnaleabddedeaf` across both Chrome and Brave.
 
 ### 3. Auto-start the Server
