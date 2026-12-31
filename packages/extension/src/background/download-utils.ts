@@ -13,6 +13,8 @@ export interface GuardAttributionCandidate {
   url?: string;
   pendingUrl?: string;
   recentUrls: ReadonlySet<string>;
+  /** URLs this tab itself requested moments ago: proof of origin even if the user has the same page open. */
+  observedUrls?: ReadonlySet<string>;
   armedUntil: number;
 }
 
@@ -320,11 +322,19 @@ function matchesExactUrl(target: string, guard: GuardAttributionCandidate): bool
   return false;
 }
 
+/** The origin a download came from: its referrer, or for a blob: URL the page that created it. */
+function getSourceOrigin(item: DownloadAttributionItem): string | undefined {
+  const fromReferrer = getHttpOrigin(item.referrer);
+  if (fromReferrer || !/^blob:/i.test(item.url)) return fromReferrer;
+  return getHttpOrigin(item.url.slice('blob:'.length));
+}
+
 /**
  * Strictly attributes a Chrome download item to an active guarded tab using 3 tiers:
- * 1. Exact `item.url` or `item.finalUrl` match in a guarded tab's `recentUrls`, `url`, or `pendingUrl`.
+ * 1. Exact `item.url` or `item.finalUrl` match in a guarded tab's `observedUrls` (wins over a user tab with the
+ *    same referrer), `recentUrls`, `url`, or `pendingUrl`.
  * 2. Exact full `item.referrer` match (normalized without hash, non-root pathname) when no unguarded tab holds it.
- * 3. Origin-only `item.referrer` match only when no unguarded tab shares that origin.
+ * 3. Origin-only `item.referrer` (or blob: creator) match only when no unguarded tab shares that origin.
  * Returns `undefined` when ambiguous so human downloads are never cancelled.
  */
 function resolveUniqueFamilyMatch(
@@ -378,12 +388,18 @@ export function attributeDownloadToGuard(
   const refNorm = normalizeUrlWithoutHash(item.referrer);
   for (const candidateUrl of candidateUrls) {
     const candidateNorm = normalizeUrlWithoutHash(candidateUrl);
-    const heldByHuman = otherTabs.some(
-      (t) =>
-        (candidateNorm && normalizeUrlWithoutHash(t.url) === candidateNorm) ||
-        (refNorm && getUrlPathname(refNorm) !== '/' && normalizeUrlWithoutHash(t.url) === refNorm),
+    if (candidateNorm && otherTabs.some((t) => normalizeUrlWithoutHash(t.url) === candidateNorm)) continue;
+    const requesters = activeGuards.filter((guard) =>
+      [...(guard.observedUrls ?? [])].some(
+        (url) => url === candidateUrl || (candidateNorm && normalizeUrlWithoutHash(url) === candidateNorm),
+      ),
     );
-    if (heldByHuman) continue;
+    const requester = resolveUniqueFamilyMatch(requesters, activeGuards);
+    if (requester) return { tabId: requester.tabId, reason: 'exact_url' };
+
+    const referrerHeldByHuman =
+      refNorm && getUrlPathname(refNorm) !== '/' && otherTabs.some((t) => normalizeUrlWithoutHash(t.url) === refNorm);
+    if (referrerHeldByHuman) continue;
     const matched = activeGuards.filter((guard) => matchesExactUrl(candidateUrl, guard));
     const chosen = resolveUniqueFamilyMatch(matched, activeGuards);
     if (chosen) {
@@ -413,7 +429,7 @@ export function attributeDownloadToGuard(
   }
 
   // Tier 3: origin-only referrer match strictly when no unguarded tab shares that origin.
-  const refOrigin = getHttpOrigin(item.referrer);
+  const refOrigin = getSourceOrigin(item);
   if (refOrigin) {
     const sharedWithUnguarded = otherTabs.some((t) => getHttpOrigin(t.url) === refOrigin);
     if (!sharedWithUnguarded) {

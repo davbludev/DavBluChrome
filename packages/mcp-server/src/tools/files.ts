@@ -33,7 +33,7 @@ export function registerFileTools(server: McpServer, dispatcher: BrowserDispatch
     name: 'download_file',
     title: 'Download file',
     description:
-      'Download a file silently using the browser session without OS Save As dialogs and wait until it finishes. Pass url for a direct silent download, OR pass a click target (ref/selector/text/x,y) plus optional destPath to click and wait (including redirect/countdown pages), OR waitForClick=true to collect a download triggered by an earlier click or countdown. Omitting destPath saves silently into the system Downloads folder and returns savedPath.',
+      'Download a file silently using the browser session without OS Save As dialogs and wait until it finishes. Pass url for a direct silent download, OR pass a click target (ref/selector/text/x,y) plus optional destPath to click and wait (including redirect/countdown pages), OR waitForClick=true with tabId to collect a download triggered by your last action in that tab, whether it already finished or is still counting down. Downloads started in a tab you use are captured silently by themselves. Omitting destPath saves silently into the system Downloads folder and returns savedPath.',
     input: {
       ...tabShape,
       url: z.string().optional().describe('Direct download URL.'),

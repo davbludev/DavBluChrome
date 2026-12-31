@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import type { Stats } from 'node:fs';
@@ -5,12 +6,16 @@ import fs from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_CHUNK_BYTES } from '@davblu/chrome-shared';
 
 const DEFAULT_MAX_CONCURRENT_UPLOADS = 16;
 const DEFAULT_MAX_PROACTIVE_CAPTURES = 200;
 const DEFAULT_TRANSFER_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+/** Virtual drives such as Google Drive may report the size of a just closed file with a delay. */
+const DEFAULT_SIZE_SETTLE_TIMEOUT_MS = 10_000;
+const SIZE_SETTLE_POLL_MS = 50;
 const MAX_FILENAME_LENGTH = 200;
 const MAX_UNIQUE_ATTEMPTS = 10_000;
 
@@ -39,6 +44,8 @@ export interface DownloadStoreOptions {
   maxChunkBytes?: number;
   maxConcurrentUploads?: number;
   maxProactiveCaptures?: number;
+  /** How long to wait for the file system to report the full size of a written file. */
+  sizeSettleTimeoutMs?: number;
   transferTtlMs?: number;
   sweepIntervalMs?: number;
 }
@@ -122,10 +129,43 @@ interface ProactiveCaptureEntry {
   consuming: boolean;
 }
 
-/** Resolves the default downloads directory (`DAVBLU_CHROME_DOWNLOADS_DIR` or `~/Downloads`). */
-export function resolveDefaultDownloadsDir(): string {
+/**
+ * Resolves the default downloads directory: `DAVBLU_CHROME_DOWNLOADS_DIR`, the Downloads folder configured in
+ * Windows (users often move it to another drive), or `~/Downloads`.
+ */
+export function resolveDefaultDownloadsDir(systemDir: () => string | undefined = windowsDownloadsDir): string {
   const override = process.env.DAVBLU_CHROME_DOWNLOADS_DIR?.trim();
-  return override ? path.resolve(override) : path.join(os.homedir(), 'Downloads');
+  return override ? path.resolve(override) : (systemDir() ?? path.join(os.homedir(), 'Downloads'));
+}
+
+const SHELL_FOLDERS_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders';
+const DOWNLOADS_FOLDER_ID = '{374DE290-123F-4565-9164-39C4925E467B}';
+let cachedWindowsDownloadsDir: { dir: string | undefined } | undefined;
+
+function windowsDownloadsDir(): string | undefined {
+  cachedWindowsDownloadsDir ??= { dir: process.platform === 'win32' ? queryWindowsDownloadsDir() : undefined };
+  return cachedWindowsDownloadsDir.dir;
+}
+
+function queryWindowsDownloadsDir(): string | undefined {
+  try {
+    const output = execFileSync('reg.exe', ['query', SHELL_FOLDERS_KEY, '/v', DOWNLOADS_FOLDER_ID], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const dir = parseRegistryPath(output);
+    // reg.exe prints in the console code page, so a non-ASCII path may come out garbled.
+    return dir && fsSync.existsSync(dir) ? dir : undefined;
+  } catch {
+    return undefined; // The value is missing while the folder is at its default location.
+  }
+}
+
+/** Reads the path from `reg query` output and expands `%VARIABLES%` in it. */
+export function parseRegistryPath(output: string): string | undefined {
+  const value = /\sREG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(output)?.[1];
+  return value?.replace(/%([^%]+)%/g, (whole, name: string) => process.env[name] ?? whole);
 }
 
 /**
@@ -177,6 +217,7 @@ export class DownloadStore {
   private readonly maxChunkBytes: number;
   private readonly maxConcurrentUploads: number;
   private readonly maxProactiveCaptures: number;
+  private readonly sizeSettleTimeoutMs: number;
   private readonly transferTtlMs: number;
 
   private readonly transfers = new Map<string, TransferRecord>();
@@ -192,6 +233,7 @@ export class DownloadStore {
     this.maxConcurrentUploads = options.maxConcurrentUploads ?? DEFAULT_MAX_CONCURRENT_UPLOADS;
     this.maxProactiveCaptures = options.maxProactiveCaptures ?? DEFAULT_MAX_PROACTIVE_CAPTURES;
     this.transferTtlMs = options.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
+    this.sizeSettleTimeoutMs = options.sizeSettleTimeoutMs ?? DEFAULT_SIZE_SETTLE_TIMEOUT_MS;
 
     const sweepIntervalMs = options.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
     if (sweepIntervalMs > 0) {
@@ -941,7 +983,12 @@ export class DownloadStore {
     if (!tmpPath) {
       throw new DownloadStoreError('Upload temporary file is missing', 409, 'TRANSFER_ABORTED');
     }
-    const stats = await statOrUndefined(tmpPath);
+    let stats = await statOrUndefined(tmpPath);
+    const deadline = Date.now() + this.sizeSettleTimeoutMs;
+    while (stats?.isFile() && stats.size !== expectedBytes && Date.now() < deadline) {
+      await sleep(SIZE_SETTLE_POLL_MS);
+      stats = await statOrUndefined(tmpPath);
+    }
     if (!stats || !stats.isFile()) {
       throw new DownloadStoreError('Upload temporary file was removed before commit', 409, 'TRANSFER_ABORTED');
     }

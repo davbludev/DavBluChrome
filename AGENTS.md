@@ -35,5 +35,6 @@ Unified MCP server (`http://127.0.0.1:19222/mcp`), local Bridge Hub (`ws://127.0
 - **Independent temp hiding:** `CURSOR_SET_VISIBILITY_TEMP` toggles `.layer.hidden`; `render()` and idle auto-hide must never overwrite `.layer.hidden` so screenshots stay clean.
 - **Human STOP authority:** only the user in the browser (popup or in-page HUD) can resume after STOP; remote `set_paused(false)` is rejected while paused.
 - **Silent download isolation:** agent downloads never trigger OS Save As dialogs (even with `PromptForDownload` enabled); every `Fetch.requestPaused` settles via non-reattaching `cdp.sendRaw`; `onDeterminingFilename` requires strict positive attribution so human downloads always pass through synchronously untouched.
+- **Guard lifetime:** a tab stays guarded 5 min after the agent last used it (`DOWNLOAD_GUARD_IDLE_MS`); real user input in the tab cuts that to 30 s after the last agent action (`DOWNLOAD_GUARD_SHARED_TAB_MS`).
 - **Self-reload:** `build.mjs` bundles a random `__BUILD_ID__` and writes it to `dist/build-id.txt` last; on `welcome` the extension reloads itself if they differ, at most once per build. Without Developer mode the browser disables the extension on reload.
 - **Map discipline:** keep this file `<= 120` lines.

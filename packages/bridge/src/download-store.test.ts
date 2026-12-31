@@ -3,10 +3,11 @@ import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DownloadStore,
   DownloadStoreError,
+  parseRegistryPath,
   resolveDefaultDownloadsDir,
   sanitizeFilename,
 } from './download-store.js';
@@ -54,10 +55,52 @@ afterEach(async () => {
 });
 
 describe('resolveDefaultDownloadsDir', () => {
-  it('uses DAVBLU_CHROME_DOWNLOADS_DIR when set and falls back to ~/Downloads', () => {
+  it('uses DAVBLU_CHROME_DOWNLOADS_DIR, then the folder set in the system, then ~/Downloads', () => {
     expect(resolveDefaultDownloadsDir()).toBe(path.resolve(downloadsDir));
     delete process.env.DAVBLU_CHROME_DOWNLOADS_DIR;
-    expect(resolveDefaultDownloadsDir()).toBe(path.join(os.homedir(), 'Downloads'));
+    expect(resolveDefaultDownloadsDir(() => 'D:\\Files')).toBe('D:\\Files');
+    expect(resolveDefaultDownloadsDir(() => undefined)).toBe(path.join(os.homedir(), 'Downloads'));
+  });
+
+  it('reads a relocated folder from reg.exe output', () => {
+    const output = (value: string) =>
+      `\r\nHKEY_CURRENT_USER\\Software\\User Shell Folders\r\n    {374DE290}    REG_EXPAND_SZ    ${value}\r\n\r\n`;
+    expect(parseRegistryPath(output('D:\\My Downloads'))).toBe('D:\\My Downloads');
+    process.env.DAVBLU_TEST_ROOT = 'E:\\me';
+    expect(parseRegistryPath(output('%DAVBLU_TEST_ROOT%\\Downloads'))).toBe('E:\\me\\Downloads');
+    delete process.env.DAVBLU_TEST_ROOT;
+    expect(parseRegistryPath('')).toBeUndefined();
+  });
+});
+
+describe('file systems that report a stale size after writing (Google Drive)', () => {
+  /** Reports a short size for temp files until `staleReads` stat calls were made. */
+  function makeStatStale(staleReads: number): void {
+    const realStat = fs.stat.bind(fs);
+    let reads = 0;
+    vi.spyOn(fs, 'stat').mockImplementation((async (file: string) => {
+      const stats = await realStat(file);
+      if (String(file).endsWith('.davblu.tmp') && reads++ < staleReads) stats.size = 3;
+      return stats;
+    }) as typeof fs.stat);
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('waits for the real size instead of discarding the file', async () => {
+    makeStatStale(3);
+    const store = createStore();
+    const saved = await store.handleCaptureSingleShot('b1', makeMockReq('complete file'));
+    expect(await fs.readFile(saved.savedPath, 'utf8')).toBe('complete file');
+  });
+
+  it('still rejects a file that stays short', async () => {
+    makeStatStale(Number.POSITIVE_INFINITY);
+    const store = createStore({ sizeSettleTimeoutMs: 120 });
+    await expect(store.handleCaptureSingleShot('b1', makeMockReq('complete file'))).rejects.toThrow(/size mismatch/i);
+    expect(await fs.readdir(downloadsDir)).toEqual([]);
   });
 });
 

@@ -28,6 +28,7 @@ import {
   commandActivityLabel,
   endTabActivity,
   isReadOnlyCommand,
+  isTabBusy,
   markTabActivity,
   resolveActivityTabId,
   syncTabOnComplete,
@@ -154,6 +155,7 @@ async function dispatch(
   const activityTabId = trackActivity ? await resolveActivityTabId(command, params) : undefined;
   if (trackActivity && activityTabId !== undefined) {
     beginTabActivity(activityTabId, agent, activityLabel);
+    downloadGuard.noteAgentActivity(activityTabId);
   }
   try {
     const result = await handler(params, agent);
@@ -169,6 +171,7 @@ async function dispatch(
   } finally {
     if (trackActivity && activityTabId !== undefined) {
       endTabActivity(activityTabId);
+      downloadGuard.noteAgentActivity(activityTabId);
     }
   }
 }
@@ -298,7 +301,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
 // ============================================================================
 
 cdp.initCdpListeners(clearTabActivity);
-downloadGuard.initDownloadGuard();
+downloadGuard.initDownloadGuard(isTabBusy);
 files.initDownloadListeners();
 
 chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
@@ -312,6 +315,10 @@ chrome.runtime.onMessage.addListener((message: UiMessage, sender, respond) => {
 
 chrome.tabs.onCreated.addListener((tab) => {
   downloadGuard.onTabCreated(tab);
+});
+
+chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
+  downloadGuard.onTabSpawned(details);
 });
 
 chrome.tabs.onActivated.addListener((activeInfo) => {

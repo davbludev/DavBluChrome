@@ -289,6 +289,31 @@ describe('attributeDownloadToGuard', () => {
     ).toBeUndefined();
   });
 
+  it('attributes a blob: download without a referrer to the page that created it', () => {
+    const item = { url: 'blob:https://bank.example.com/1f0c', referrer: '' };
+    const guard = makeGuard({ tabId: 9, url: 'https://bank.example.com/docs' });
+    expect(attributeDownloadToGuard(item, [guard], [], now)).toEqual({ tabId: 9, reason: 'origin' });
+    const userTab = { tabId: 1, url: 'https://bank.example.com/home', active: true };
+    expect(attributeDownloadToGuard(item, [guard], [userTab], now)).toBeUndefined();
+  });
+
+  it('trusts a request the guarded tab just made even if the user has the same page open', () => {
+    const url = 'https://cdn.example.com/out.csv';
+    const referrer = 'https://app.example.com/reports/monthly';
+    const guard = makeGuard({ tabId: 8, url: referrer, recentUrls: new Set([url]) });
+    const userTab = { tabId: 1, url: referrer, active: true };
+    expect(attributeDownloadToGuard({ url, referrer }, [guard], [userTab], now)).toBeUndefined();
+    const observed = { ...guard, observedUrls: new Set([url]) };
+    expect(attributeDownloadToGuard({ url, referrer }, [observed], [userTab], now)).toEqual({
+      tabId: 8,
+      reason: 'exact_url',
+    });
+    // The user's own tab sits on the download URL itself: ambiguous, so hands off.
+    expect(
+      attributeDownloadToGuard({ url, referrer: '' }, [observed], [{ tabId: 1, url, active: true }], now),
+    ).toBeUndefined();
+  });
+
   it('ignores expired guards and malformed URLs safely', () => {
     const expired = makeGuard({ tabId: 5, url: 'https://app.example.com/export', armedUntil: now });
     expect(

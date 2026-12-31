@@ -9,9 +9,12 @@ import {
   getGuardCountForTests,
   handleDeterminingFilename,
   initDownloadGuard,
+  lastAgentActionAt,
+  noteAgentActivity,
   isSuppressedDownloadId,
   onTabActivated,
   onTabCreated,
+  onTabSpawned,
   onTabUpdated,
   registerExplicitWaiter,
   resetDownloadGuardForTests,
@@ -32,6 +35,7 @@ let downloadsEraseMock: ReturnType<typeof vi.fn>;
 let tabsQueryMock: ReturnType<typeof vi.fn>;
 let tabsGetMock: ReturnType<typeof vi.fn>;
 let fetchMock: ReturnType<typeof vi.fn>;
+let agentBusy = false;
 
 function makeDownloadItem(overrides: Partial<chrome.downloads.DownloadItem> = {}): chrome.downloads.DownloadItem {
   return {
@@ -115,7 +119,8 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
 
   cdp.initCdpListeners();
-  initDownloadGuard();
+  agentBusy = false;
+  initDownloadGuard(() => agentBusy);
 });
 
 afterEach(() => {
@@ -589,5 +594,267 @@ describe('disarmAll, popup propagation & withAgentTabCreation', () => {
 
     await expect(waiter.promise).rejects.toThrow(/no longer available/i);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+/** Serves the file and the bridge capture endpoint, and records what reached the bridge. */
+function mockCaptureBackend(fileUrlPart: string): void {
+  fetchMock.mockImplementation(async (input: string) => {
+    if (input.includes('/downloads/')) {
+      return new Response(
+        JSON.stringify({ ok: true, savedPath: 'C:/tmp/captured.zip', filename: 'captured.zip', fileSize: 4 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (input.includes(fileUrlPart)) {
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${input}`);
+  });
+}
+
+function completedDownloads(): string[] {
+  return [...state.downloads.values()].filter((d) => d.state === 'complete').map((d) => d.url);
+}
+
+/** Arms tab 1 and returns the hook source and nonce sent to the page. */
+async function armAndReadHook(): Promise<{ source: string; nonce: string }> {
+  cdp.attachedTabs.add(1);
+  await armTab(1);
+  const call = sendCommandMock.mock.calls.find(([, method]) => method === 'Page.addScriptToEvaluateOnNewDocument');
+  const source = String((call?.[2] as { source?: string } | undefined)?.source ?? '');
+  return { source, nonce: /const initNonce = "([0-9a-f]+)"/.exec(source)?.[1] ?? '' };
+}
+
+function reportFromPage(nonce: string, payload: Record<string, unknown>): void {
+  debuggerEventListener?.({ tabId: 1 }, 'Runtime.bindingCalled', {
+    name: '__davbluReportDownload',
+    payload: JSON.stringify({ nonce, ...payload }),
+  });
+}
+
+describe('downloads that start long after the agent action', () => {
+  const start = 1_800_000_000_000;
+  let now = start;
+
+  beforeEach(() => {
+    now = start;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  });
+
+  const interceptsReferrerDownload = () => handleDeterminingFilename(makeDownloadItem({ id: 700 }), vi.fn());
+
+  it('still intercepts minutes after the click', async () => {
+    await armAndReadHook();
+    now += 4 * 60_000;
+    expect(interceptsReferrerDownload()).toBe(true);
+  });
+
+  it('stays armed while the agent keeps watching the tab, and expires once it stops', async () => {
+    await armAndReadHook();
+    for (let i = 0; i < 5; i++) {
+      now += 2 * 60_000;
+      noteAgentActivity(1);
+    }
+    expect(interceptsReferrerDownload()).toBe(true);
+    now += 6 * 60_000;
+    expect(interceptsReferrerDownload()).toBe(false);
+  });
+
+  it('gives the tab back once a person uses it after the agent has been idle', async () => {
+    const { nonce } = await armAndReadHook();
+    now += 60_000;
+    reportFromPage(nonce, { kind: 'user_input' });
+    expect(getGuardCountForTests()).toBe(0);
+    expect(interceptsReferrerDownload()).toBe(false);
+  });
+
+  it('keeps a short window when a person touches the tab right after an agent action', async () => {
+    const { nonce } = await armAndReadHook();
+    now += 5_000;
+    reportFromPage(nonce, { kind: 'user_input' });
+    noteAgentActivity(1); // Merely looking at the page does not take the tab back.
+    now += 20_000;
+    expect(interceptsReferrerDownload()).toBe(true);
+    now += 10_000;
+    expect(interceptsReferrerDownload()).toBe(false);
+  });
+
+  it('does not mistake the input of a running agent command, or a tab with a waiter, for a person', async () => {
+    const { nonce } = await armAndReadHook();
+    now += 60_000;
+    agentBusy = true;
+    reportFromPage(nonce, { kind: 'user_input' });
+    expect(getGuardCountForTests()).toBe(1);
+    agentBusy = false;
+    const waiter = registerExplicitWaiter({ tabId: 1, timeoutMs: 60_000 });
+    reportFromPage(nonce, { kind: 'user_input' });
+    expect(getGuardCountForTests()).toBe(1);
+    waiter.cancel();
+  });
+
+  it('remembers when the agent last acted, not when it re-armed for the same action', async () => {
+    await armAndReadHook();
+    now += 5_000;
+    await armTab(1, { sameAction: true });
+    expect(lastAgentActionAt(1)).toBe(start);
+    now += 5_000;
+    await armTab(1);
+    expect(lastAgentActionAt(1)).toBe(now);
+    expect(lastAgentActionAt()).toBe(now);
+  });
+});
+
+describe('attribution when the user has the same page open', () => {
+  beforeEach(() => onTabUpdated(2, 'https://app.example.com/export'));
+
+  it('intercepts a download the guarded tab itself requested, once', async () => {
+    await armAndReadHook();
+    mockCaptureBackend('/files/report.zip');
+    debuggerEventListener?.({ tabId: 1 }, 'Network.requestWillBeSent', {
+      requestId: 'r1',
+      type: 'Document',
+      timestamp: 1,
+      request: { url: 'https://cdn.example.com/files/report.zip', method: 'GET', headers: {} },
+    });
+    expect(handleDeterminingFilename(makeDownloadItem({ id: 710 }), vi.fn())).toBe(true);
+    await flushMicrotasks();
+    expect(completedDownloads()).toEqual(['https://cdn.example.com/files/report.zip']);
+    // The same link clicked later by the person in their own tab is theirs.
+    expect(handleDeterminingFilename(makeDownloadItem({ id: 711 }), vi.fn())).toBe(false);
+  });
+
+  it('intercepts a download tab opened without an opener (rel=noopener)', async () => {
+    await armAndReadHook();
+    mockCaptureBackend('/files/report.zip');
+    const url = 'https://cdn.example.com/files/report.zip';
+    onTabCreated({ id: 60, pendingUrl: url, active: true, incognito: false } as chrome.tabs.Tab);
+    onTabSpawned({ sourceTabId: 1, tabId: 60, url });
+    expect(getGuardCountForTests()).toBe(2);
+    expect(handleDeterminingFilename(makeDownloadItem({ id: 712, referrer: '' }), vi.fn())).toBe(true);
+  });
+
+  it('ignores tabs spawned from tabs the agent does not control', () => {
+    onTabSpawned({ sourceTabId: 2, tabId: 61, url: 'https://cdn.example.com/files/report.zip' });
+    expect(getGuardCountForTests()).toBe(0);
+  });
+});
+
+describe('capture completeness', () => {
+  it('captures a batch of files from one click and starts counting anew on the next action', async () => {
+    const { nonce } = await armAndReadHook();
+    mockCaptureBackend('/batch/');
+    const batch = (offset: number) => {
+      for (let i = 0; i < 20; i++) {
+        reportFromPage(nonce, { kind: 'anchor_url', url: `https://app.example.com/batch/${offset + i}.zip`, filename: '' });
+      }
+    };
+    batch(0);
+    await flushMicrotasks();
+    expect(completedDownloads()).toHaveLength(20);
+    await armTab(1);
+    batch(20);
+    await flushMicrotasks();
+    expect(completedDownloads()).toHaveLength(40);
+  });
+
+  it('hands an intercepted native blob: download to the page hook that still holds the blob', async () => {
+    const { nonce } = await armAndReadHook();
+    const url = 'blob:https://app.example.com/1234';
+    reportFromPage(nonce, { kind: 'download_hint', url });
+    sendCommandMock.mockImplementation(async (_target: unknown, method: string, params?: any) =>
+      method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration).includes('captureBlobUrl')
+        ? { result: { value: true } }
+        : {},
+    );
+    const item = makeDownloadItem({ id: 720, url, finalUrl: url, referrer: '', filename: 'export.txt' });
+    expect(handleDeterminingFilename(item, vi.fn())).toBe(true);
+    await flushMicrotasks();
+    expect(downloadsCancelMock).toHaveBeenCalledWith(720);
+    expect(sendCommandMock).toHaveBeenCalledWith(
+      { tabId: 1 },
+      'Runtime.callFunctionOn',
+      expect.objectContaining({ arguments: [{ value: url }, { value: 'export.txt' }] }),
+    );
+  });
+});
+
+describe('Layer 1: main-world hook on anchors that never reach window', () => {
+  class FakeMouseEvent extends Event {}
+
+  class FakeAnchor extends EventTarget {
+    isConnected = false;
+    href: string | null = 'blob:https://app.example.com/abc';
+    nativeDownloads = 0;
+    hasAttribute(name: string): boolean {
+      return name === 'download';
+    }
+    getAttribute(name: string): string | null {
+      return name === 'href' ? this.href : 'export.txt';
+    }
+    setAttribute(_href: string, value: string): void {
+      this.href = value;
+    }
+    removeAttribute(): void {
+      this.href = null;
+    }
+    click(): void {
+      this.dispatchNatively(new FakeMouseEvent('click', { bubbles: true, cancelable: true }));
+    }
+    dispatchNatively(event: Event): boolean {
+      const proceed = EventTarget.prototype.dispatchEvent.call(this, event);
+      if (proceed && this.href) this.nativeDownloads++; // Stands in for the browser's default action.
+      return proceed;
+    }
+  }
+
+  async function installHook() {
+    const { source } = await armAndReadHook();
+    const reports: Array<Record<string, unknown>> = [];
+    class Anchor extends FakeAnchor {}
+    // The hook wraps whatever the prototype offers; give it the default-action aware variant.
+    Object.defineProperty(Anchor.prototype, 'dispatchEvent', {
+      value: FakeAnchor.prototype.dispatchNatively,
+      configurable: true,
+      writable: true,
+    });
+    const blob = new Blob(['data'], { type: 'text/plain' });
+    const fakeUrl = { createObjectURL: () => 'blob:https://app.example.com/abc', revokeObjectURL: () => undefined };
+    const fakeWindow = Object.assign(new EventTarget(), {
+      __davbluReportDownload: (json: string) => reports.push(JSON.parse(json)),
+    });
+    new Function('window', 'document', 'URL', 'HTMLAnchorElement', 'MouseEvent', 'location', `return ${source}`)(
+      fakeWindow,
+      {},
+      fakeUrl,
+      Anchor,
+      FakeMouseEvent,
+      { href: 'https://app.example.com/', origin: 'https://app.example.com' },
+    );
+    (fakeUrl.createObjectURL as (b: Blob) => string)(blob);
+    const captures = () => reports.filter((report) => report.kind === 'blob_ready');
+    return { anchor: new Anchor(), captures, fakeWindow };
+  }
+
+  it('captures dispatchEvent(new MouseEvent("click")) on a detached anchor (FileSaver.js)', async () => {
+    const { anchor, captures } = await installHook();
+    expect(anchor.dispatchEvent(new FakeMouseEvent('click'))).toBe(true); // Not cancelable, like the library's.
+    expect(captures()).toMatchObject([{ filename: 'export.txt', size: 4 }]);
+    expect(anchor.nativeDownloads).toBe(0);
+    expect(anchor.href).toBe('blob:https://app.example.com/abc');
+  });
+
+  it('captures click() on a detached anchor and respects a page that prevented it', async () => {
+    const { anchor, captures } = await installHook();
+    anchor.click();
+    expect(captures()).toHaveLength(1);
+    anchor.addEventListener('click', (event) => event.preventDefault());
+    anchor.click();
+    expect(anchor.dispatchEvent(new FakeMouseEvent('click', { cancelable: true }))).toBe(false);
+    expect(captures()).toHaveLength(1);
+    expect(anchor.nativeDownloads).toBe(0);
   });
 });

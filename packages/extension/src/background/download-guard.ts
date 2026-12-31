@@ -2,6 +2,7 @@ import {
   DEFAULT_DOWNLOAD_TIMEOUT_MS,
   DOWNLOAD_CHUNK_BYTES,
   DOWNLOAD_GUARD_IDLE_MS,
+  DOWNLOAD_GUARD_SHARED_TAB_MS,
   MAX_DOWNLOAD_BYTES,
   MAX_IN_PAGE_CAPTURE_BYTES,
 } from '@davblu/chrome-shared';
@@ -29,10 +30,14 @@ import { nextSilentDownloadId, putDownload, state } from './state.js';
 
 const BINDING_NAME = '__davbluReportDownload';
 const SINGLE_SHOT_MAX_BYTES = 8 * 1024 * 1024;
-const MAX_PASSIVE_CAPTURES_PER_WINDOW = 5;
+const MAX_PASSIVE_CAPTURES_PER_ACTION = 20;
 const MAX_RECENT_URLS_PER_TAB = 64;
 const MAX_SUPPRESSED_IDS = 200;
 const CLOSED_POPUP_GRACE_MS = 5_000;
+/** Watching a tab extends its guard only after this much of the window was used up. */
+const GUARD_EXTENSION_STEP_MS = 60_000;
+/** How long a request made by a guarded tab proves that a matching native download belongs to it. */
+const OBSERVED_REQUEST_TTL_MS = 30_000;
 const PAUSED_ERROR_MESSAGE = 'Agent paused by user via STOP button in browser';
 
 interface KnownTab {
@@ -58,6 +63,10 @@ interface GuardEntry {
   parentTabId?: number;
   incognito: boolean;
   armedUntil: number;
+  /** Start of the last agent action that may trigger a download. Merely reading the page does not count. */
+  lastActionAt: number;
+  /** A person used this tab since the last agent action. */
+  usedByPerson: boolean;
   inFlightTransfers: number;
   activeControllers: Set<AbortController>;
   passiveCaptureCount: number;
@@ -69,6 +78,7 @@ interface GuardEntry {
   controllers: Map<string, string>; // `${sessionKey}:${contextId}` -> objectId
   fetchSessions: Set<string>; // 'main' | sessionId
   recentUrls: Set<string>;
+  observedRequests: Map<string, number>; // URL requested by this tab -> time
   url?: string;
   pendingUrl?: string;
   childTabIds: Set<number>;
@@ -82,6 +92,7 @@ interface ClosedGuardedPopup {
   url?: string;
   pendingUrl?: string;
   recentUrls: Set<string>;
+  observedRequests: Map<string, number>;
   expiresAt: number;
 }
 
@@ -127,6 +138,8 @@ let initialized = false;
 let knownTabsSeeded = false;
 let seedingKnownTabs: Promise<void> | undefined;
 let cdpUnsubscribers: Array<() => void> = [];
+/** Tells input dispatched by a running agent command apart from a person's. */
+let isAgentBusy: (tabId: number) => boolean = () => false;
 
 function assertNotPaused(): void {
   if (state.paused) throw new Error(PAUSED_ERROR_MESSAGE);
@@ -177,6 +190,24 @@ function recordRecentUrl(guard: GuardEntry, url?: string): void {
     const oldest = guard.recentUrls.values().next().value;
     if (oldest !== undefined) guard.recentUrls.delete(oldest);
   }
+}
+
+/** Records a URL that the guarded tab itself requested, as opposed to a page it merely shows. */
+function recordObservedRequest(guard: GuardEntry, url?: string): void {
+  if (!url) return;
+  if (!/^blob:/i.test(url)) recordRecentUrl(guard, url);
+  guard.observedRequests.delete(url);
+  guard.observedRequests.set(url, Date.now());
+  if (guard.observedRequests.size > MAX_RECENT_URLS_PER_TAB) {
+    const oldest = guard.observedRequests.keys().next().value;
+    if (oldest !== undefined) guard.observedRequests.delete(oldest);
+  }
+}
+
+function freshObservedUrls(observedRequests: ReadonlyMap<string, number>, now: number): Set<string> {
+  const fresh = new Set<string>();
+  for (const [url, at] of observedRequests) if (now - at < OBSERVED_REQUEST_TTL_MS) fresh.add(url);
+  return fresh;
 }
 
 function isHtmlMime(mime?: string): boolean {
@@ -272,9 +303,10 @@ async function seedKnownTabs(): Promise<void> {
 }
 
 /** Wires CDP listeners for the silent download engine. Call synchronously at SW startup. */
-export function initDownloadGuard(): void {
+export function initDownloadGuard(isBusy: (tabId: number) => boolean = () => false): void {
   if (initialized) return;
   initialized = true;
+  isAgentBusy = isBusy;
   cdpUnsubscribers = [
     cdp.onFetchRequestPaused((tabId, sessionId, params) => {
       void handleFetchRequestPaused(tabId, sessionId, params);
@@ -321,7 +353,7 @@ export function initDownloadGuard(): void {
       const guard = guards.get(tabId);
       if (!guard || guard.armedUntil <= Date.now()) return;
       if (!resourceType || resourceType === 'Document' || resourceType === 'Other') {
-        recordRecentUrl(guard, url);
+        recordObservedRequest(guard, url);
       }
     }),
     cdp.onSessionForgotten((tabId, terminal) => {
@@ -353,26 +385,7 @@ export function onTabCreated(tab: chrome.tabs.Tab): void {
     pendingAgentTabCreations.shift();
   }
 
-  let parent: GuardEntry | undefined;
-  if (tab.openerTabId !== undefined) {
-    const candidate = guards.get(tab.openerTabId);
-    if (candidate && candidate.armedUntil > now && !state.paused) {
-      parent = candidate;
-    }
-  }
-
-  if (parent) {
-    parent.childTabIds.add(tab.id);
-    const guard = getOrCreateGuard(tab.id, parent.armedUntil, {
-      parentTabId: parent.tabId,
-      incognito: tab.incognito === true || parent.incognito,
-    });
-    guard.pendingUrl = tab.pendingUrl || url;
-    guard.url = tab.url || guard.url;
-    recordRecentUrl(guard, url);
-    void armTab(tab.id, { deadline: parent.armedUntil, pendingUrl: guard.pendingUrl }).catch(() => undefined);
-    return;
-  }
+  if (tab.openerTabId !== undefined && armChildTab(tab.openerTabId, tab.id, url, tab.incognito === true)) return;
 
   if (pendingAgentTabCreations.length > 0 && !state.paused) {
     // Match by URL when available, falling back to oldest pending creation token.
@@ -392,6 +405,29 @@ export function onTabCreated(tab: chrome.tabs.Tab): void {
   }
 }
 
+/**
+ * Handles `webNavigation.onCreatedNavigationTarget`. Unlike `openerTabId`, it names the source tab for
+ * rel=noopener links too.
+ */
+export function onTabSpawned(details: { sourceTabId: number; tabId: number; url: string }): void {
+  armChildTab(details.sourceTabId, details.tabId, details.url || undefined, false);
+}
+
+/** Extends an active guard to a tab opened from it. Returns false when the source tab is not guarded. */
+function armChildTab(parentTabId: number, tabId: number, url: string | undefined, incognito: boolean): boolean {
+  const parent = guards.get(parentTabId);
+  if (!parent || parent.armedUntil <= Date.now() || state.paused) return false;
+  parent.childTabIds.add(tabId);
+  const guard = getOrCreateGuard(tabId, parent.armedUntil, {
+    parentTabId,
+    incognito: incognito || parent.incognito,
+  });
+  if (url) guard.pendingUrl = url;
+  recordObservedRequest(guard, url);
+  void armTab(tabId, { deadline: parent.armedUntil, pendingUrl: url, sameAction: true }).catch(() => undefined);
+  return true;
+}
+
 export function onTabUpdated(tabId: number, url?: string): void {
   if (url) {
     const known = knownTabs.get(tabId);
@@ -402,7 +438,7 @@ export function onTabUpdated(tabId: number, url?: string): void {
   if (guard && url) {
     guard.url = url;
     guard.pendingUrl = undefined;
-    recordRecentUrl(guard, url);
+    recordObservedRequest(guard, url);
   }
 }
 
@@ -440,6 +476,7 @@ export function forgetTab(tabId: number): void {
       url: guard.url,
       pendingUrl: guard.pendingUrl,
       recentUrls: new Set(guard.recentUrls),
+      observedRequests: new Map(guard.observedRequests),
       expiresAt: Math.min(guard.armedUntil, now + CLOSED_POPUP_GRACE_MS),
     });
   }
@@ -482,6 +519,8 @@ function getOrCreateGuard(
       parentTabId: meta.parentTabId,
       incognito: meta.incognito === true,
       armedUntil: desiredDeadline,
+      lastActionAt: Date.now(),
+      usedByPerson: false,
       inFlightTransfers: 0,
       activeControllers: new Set(),
       passiveCaptureCount: 0,
@@ -493,6 +532,7 @@ function getOrCreateGuard(
       controllers: new Map(),
       fetchSessions: new Set(),
       recentUrls: new Set(),
+      observedRequests: new Map(),
       url: knownTabs.get(tabId)?.url,
       childTabIds: new Set(),
     };
@@ -541,7 +581,7 @@ function scheduleIdleCheck(guard: GuardEntry): void {
 function propagateDeadlineToChildren(guard: GuardEntry): void {
   for (const childId of guard.childTabIds) {
     const child = guards.get(childId);
-    if (!child) continue;
+    if (!child || child.usedByPerson) continue;
     if (guard.armedUntil > child.armedUntil) {
       child.armedUntil = guard.armedUntil;
       scheduleIdleCheck(child);
@@ -550,9 +590,43 @@ function propagateDeadlineToChildren(guard: GuardEntry): void {
   }
 }
 
+/** Keeps an armed tab guarded while the agent uses it in ways that cannot trigger a download, e.g. waiting. */
+export function noteAgentActivity(tabId: number): void {
+  const guard = guards.get(tabId);
+  if (!guard || guard.usedByPerson || state.paused) return;
+  const deadline = Date.now() + DOWNLOAD_GUARD_IDLE_MS;
+  if (deadline - guard.armedUntil < GUARD_EXTENSION_STEP_MS) return;
+  guard.armedUntil = deadline;
+  scheduleIdleCheck(guard);
+  propagateDeadlineToChildren(guard);
+  void refreshLiveControllers(guard).catch(() => undefined);
+}
+
+/** When the agent last did something that may trigger a download, in `tabId` or in any guarded tab. */
+export function lastAgentActionAt(tabId?: number): number | undefined {
+  if (tabId !== undefined) return guards.get(tabId)?.lastActionAt;
+  return guards.size > 0 ? Math.max(...[...guards.values()].map((guard) => guard.lastActionAt)) : undefined;
+}
+
+/** A person took over the tab: their downloads must stay native, so only a short window remains. */
+function onPersonInput(guard: GuardEntry): void {
+  if (isAgentBusy(guard.tabId)) return;
+  if (guard.inFlightTransfers > 0 || guard.explicitWaiters.length > 0 || globalWaiters.length > 0) return;
+  guard.usedByPerson = true;
+  const deadline = guard.lastActionAt + DOWNLOAD_GUARD_SHARED_TAB_MS;
+  if (deadline <= Date.now()) {
+    void disarmTab(guard.tabId);
+    return;
+  }
+  guard.armedUntil = Math.min(guard.armedUntil, deadline);
+  scheduleIdleCheck(guard);
+  void refreshLiveControllers(guard).catch(() => undefined);
+}
+
+/** Guards a tab. Pass `sameAction` when re-arming for an action that already armed it. */
 export async function armTab(
   tabId: number,
-  options: { deadline?: number; pendingUrl?: string } = {},
+  options: { deadline?: number; pendingUrl?: string; sameAction?: boolean } = {},
 ): Promise<void> {
   if (state.paused) return;
   const gen = guardGeneration;
@@ -570,6 +644,11 @@ export async function armTab(
   const now = Date.now();
   const desired = Math.max(now + DOWNLOAD_GUARD_IDLE_MS, options.deadline ?? 0);
   const guard = getOrCreateGuard(tabId, desired, { incognito: tab?.incognito === true });
+  if (!options.sameAction) {
+    guard.lastActionAt = now;
+    guard.usedByPerson = false;
+    guard.passiveCaptureCount = 0;
+  }
   if (tab) {
     if (tab.url) {
       guard.url = tab.url;
@@ -1015,7 +1094,7 @@ export function registerExplicitWaiter(options: {
     propagateDeadlineToChildren(guard);
   } else {
     globalWaiters.push(waiter);
-    // Pin all currently active guards so a 30s passive guard doesn't expire during a 60s waitForClick.
+    // Pin all currently active guards so that none expires during a long waitForClick.
     for (const guard of guards.values()) {
       if (guard.armedUntil > Date.now() && deadline > guard.armedUntil) {
         guard.armedUntil = deadline;
@@ -1168,6 +1247,7 @@ function buildMainWorldHookScript(options: {
     const origCreateObjectURL = URL.createObjectURL;
     const origRevokeObjectURL = URL.revokeObjectURL;
     const origAnchorClick = HTMLAnchorElement.prototype.click;
+    const origDispatchEvent = HTMLAnchorElement.prototype.dispatchEvent;
     const origShowSaveFilePicker =
       typeof window.showSaveFilePicker === 'function' ? window.showSaveFilePicker : undefined;
 
@@ -1250,6 +1330,8 @@ function buildMainWorldHookScript(options: {
           if (oldest !== undefined) blobUrls.delete(oldest);
         }
         blobUrls.set(url, obj);
+        // Proves whose download it is if this blob is saved in a way the hooks below cannot see.
+        safeReport({ kind: 'download_hint', url });
       }
       return url;
     };
@@ -1259,43 +1341,92 @@ function buildMainWorldHookScript(options: {
         setTimeout(() => {
           blobUrls.delete(url);
           try { origRevokeObjectURL.call(URL, url); } catch {}
-        }, 500);
+        }, 10_000); // Pages revoke right after the click, before the capture or its native fallback has read the blob.
         return;
       }
       blobUrls.delete(url);
       return origRevokeObjectURL.call(this, url);
     };
 
-    // Deduplicated <a download>: detached anchors cannot bubble to window, connected anchors bubble once.
+    // Scripted clicks are caught on the anchor itself: it may be detached, or the page may stop the event.
+    function captureOnAnchor(anchor, dispatch) {
+      let captured = false;
+      let removedHref = null;
+      const onClick = (event) => {
+        if (event.defaultPrevented || !handleAnchorDownload(anchor)) return;
+        captured = true;
+        event.preventDefault();
+        if (!event.defaultPrevented) {
+          // FileSaver.js dispatches a non-cancelable event; without href the browser has nothing to download.
+          removedHref = anchor.getAttribute('href');
+          anchor.removeAttribute('href');
+        }
+      };
+      anchor.addEventListener('click', onClick);
+      try {
+        const proceed = dispatch();
+        return captured || proceed; // The page must not see our preventDefault as its own.
+      } finally {
+        anchor.removeEventListener('click', onClick);
+        if (removedHref !== null) anchor.setAttribute('href', removedHref);
+      }
+    }
+
     HTMLAnchorElement.prototype.click = function () {
-      if (isArmed() && !this.isConnected && this.hasAttribute('download')) {
-        if (handleAnchorDownload(this)) return;
+      if (isArmed() && this.hasAttribute('download')) {
+        captureOnAnchor(this, () => origAnchorClick.apply(this, arguments));
+        return;
       }
       return origAnchorClick.apply(this, arguments);
     };
 
-    window.addEventListener(
-      'click',
-      (event) => {
-        if (!isArmed() || event.defaultPrevented) return;
-        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-        let anchor = null;
-        for (const node of path) {
-          if (node instanceof HTMLAnchorElement) {
-            anchor = node;
-            break;
-          }
-        }
-        if (!anchor && event.target && typeof event.target.closest === 'function') {
-          anchor = event.target.closest('a');
-        }
-        if (!anchor || !anchor.hasAttribute('download')) return;
-        if (handleAnchorDownload(anchor)) {
-          event.preventDefault();
-        }
-      },
-      false,
-    );
+    HTMLAnchorElement.prototype.dispatchEvent = function (event) {
+      const dispatch = () => origDispatchEvent.apply(this, arguments);
+      const isDownloadClick =
+        isArmed() && event instanceof MouseEvent && event.type === 'click' && this.hasAttribute('download');
+      return isDownloadClick ? captureOnAnchor(this, dispatch) : dispatch();
+    };
+
+    function clickedDownloadAnchor(event) {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      let anchor = path.find((node) => node instanceof HTMLAnchorElement);
+      if (!anchor && event.target && typeof event.target.closest === 'function') {
+        anchor = event.target.closest('a');
+      }
+      return anchor && anchor.hasAttribute('download') ? anchor : null;
+    }
+
+    // If the page stops the event before it bubbles here, the browser downloads natively; the hint lets
+    // the background attribute that download to this tab.
+    const hintAnchorDownload = (event) => {
+      if (!isArmed()) return;
+      const anchor = clickedDownloadAnchor(event);
+      if (anchor && anchor.href) safeReport({ kind: 'download_hint', url: anchor.href });
+    };
+
+    const captureAnchorDownload = (event) => {
+      if (!isArmed() || event.defaultPrevented || !event.cancelable) return;
+      const anchor = clickedDownloadAnchor(event);
+      if (anchor && handleAnchorDownload(anchor)) event.preventDefault();
+    };
+
+    let lastInputReportAt = 0;
+    const reportUserInput = (event) => {
+      const now = Date.now();
+      if (!event.isTrusted || !isArmed() || now - lastInputReportAt < 1_000) return;
+      lastInputReportAt = now;
+      safeReport({ kind: 'user_input' });
+    };
+
+    // document.open() strips every window listener but keeps the hooks above, so this runs on each arm().
+    // Adding a listener that is already there does nothing.
+    function listenOnWindow() {
+      window.addEventListener('click', hintAnchorDownload, true);
+      window.addEventListener('click', captureAnchorDownload, false);
+      window.addEventListener('pointerdown', reportUserInput, true);
+      window.addEventListener('keydown', reportUserInput, true);
+    }
+    listenOnWindow();
 
     if (origShowSaveFilePicker) {
       window.showSaveFilePicker = async function (pickerOptions) {
@@ -1490,12 +1621,19 @@ function buildMainWorldHookScript(options: {
       arm(nextNonce, nextArmedUntil) {
         currentNonce = nextNonce;
         armedUntil = nextArmedUntil;
+        listenOnWindow();
       },
       disarm() {
         armedUntil = 0;
         stagedBlobs.clear();
         pinnedBlobs.clear();
         blobUrls.clear();
+      },
+      captureBlobUrl(url, filename) {
+        const blob = blobUrls.get(url);
+        if (!blob) return false;
+        stageAndReportBlob(blob, filename, blob.type, url);
+        return true;
       },
       async readChunk(key, offset, length) {
         const strKey = String(key);
@@ -1633,6 +1771,18 @@ async function handleRuntimeBindingCalled(
   }
   if (!payload || payload.nonce !== guard.nonce) return;
 
+  if (payload.kind === 'user_input') {
+    onPersonInput(guard);
+    return;
+  }
+
+  if (payload.kind === 'download_hint') {
+    const url = String(payload.url ?? '');
+    // The browser honors <a download> only for these; anything else becomes a regular navigation.
+    if (/^blob:/i.test(url) || sameOrigin(guard.url, url)) recordObservedRequest(guard, url);
+    return;
+  }
+
   if (payload.kind === 'blob_error') {
     const err = new Error(String(payload.error || 'In-page download capture failed'));
     const waiter = claimMatchingWaiter(tabId, { filename: '', url: String(payload.url || '') }, guard.parentTabId);
@@ -1660,7 +1810,7 @@ async function handleRuntimeBindingCalled(
       }
     }
     recordRecentUrl(guard, url);
-    if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_WINDOW) return;
+    if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_ACTION) return;
     if (!waiter) guard.passiveCaptureCount++;
     guard.inFlightTransfers++;
     try {
@@ -1705,7 +1855,7 @@ async function handleRuntimeBindingCalled(
       return;
     }
 
-    if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_WINDOW) {
+    if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_ACTION) {
       await releasePageBlob(tabId, sessionId, controllerObjectId, key);
       return;
     }
@@ -1806,6 +1956,29 @@ async function handleRuntimeBindingCalled(
   }
 }
 
+/** Asks the page hooks to capture a blob: URL they still hold. Returns false when none does. */
+async function captureTrackedBlob(guard: GuardEntry, url: string, filename?: string): Promise<boolean> {
+  for (const [key, objectId] of [...guard.controllers]) {
+    const sessKey = key.slice(0, key.indexOf(':'));
+    const res = await cdp
+      .sendRaw<{ result?: { value?: boolean } }>(
+        guard.tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: 'function(u, f) { return this.captureBlobUrl(u, f); }',
+          arguments: [{ value: url }, { value: filename ?? '' }],
+          returnByValue: true,
+        },
+        sessKey === 'main' ? undefined : sessKey,
+        2_000,
+      )
+      .catch(() => undefined);
+    if (res?.result?.value === true) return true;
+  }
+  return false;
+}
+
 async function releasePageBlob(
   tabId: number,
   sessionId: string | undefined,
@@ -1872,12 +2045,13 @@ async function handleFetchRequestPaused(
 
   const url = String(params.request?.url ?? '');
   recordRecentUrl(guard, url);
+  guard.observedRequests.delete(url); // Captured here, so it no longer explains a native download.
   const contentDisposition = getHeaderValue(headers, 'content-disposition');
   const mime = extractMimeType(getHeaderValue(headers, 'content-type')) || undefined;
   const inferredName = inferDownloadFilename(undefined, contentDisposition, url, mime);
   const waiter = claimMatchingWaiter(tabId, { filename: inferredName, url }, guard.parentTabId);
 
-  if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_WINDOW) {
+  if (!waiter && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_ACTION) {
     await cdp
       .sendRaw(tabId, 'Fetch.failRequest', { requestId, errorReason: 'Aborted' }, sessionId, 4_000)
       .catch(() => undefined);
@@ -2018,6 +2192,7 @@ export function handleDeterminingFilename(
       url: guard.url,
       pendingUrl: guard.pendingUrl,
       recentUrls: guard.recentUrls,
+      observedUrls: freshObservedUrls(guard.observedRequests, now),
       armedUntil: guard.armedUntil,
     });
   }
@@ -2029,6 +2204,7 @@ export function handleDeterminingFilename(
       url: popup.url,
       pendingUrl: popup.pendingUrl,
       recentUrls: popup.recentUrls,
+      observedUrls: freshObservedUrls(popup.observedRequests, now),
       armedUntil: popup.expiresAt,
     });
   }
@@ -2064,6 +2240,9 @@ export function handleDeterminingFilename(
   // Positively attributed to an active agent-guarded tab: suppress & cancel BEFORE Save As opens.
   addSuppressedDownloadId(item.id);
   state.downloads.delete(item.id);
+  const source = guards.get(attribution.tabId) ?? recentlyClosedPopups.get(attribution.tabId);
+  source?.observedRequests.delete(item.url);
+  source?.observedRequests.delete(item.finalUrl);
 
   void (async () => {
     let cancelled = false;
@@ -2088,6 +2267,10 @@ export function handleDeterminingFilename(
     const knownIncognito = item.incognito === true || guard?.incognito === true || closedPopup?.incognito === true;
     const targetUrl = item.finalUrl || item.url;
     const itemBasename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
+    const isBlob = /^blob:/i.test(targetUrl);
+    // The page hook reports the blob back as a regular in-page capture, which also finds its waiter.
+    if (cancelled && isBlob && guard && (await captureTrackedBlob(guard, targetUrl, itemBasename))) return;
+
     const waiter = claimMatchingWaiter(
       attribution.tabId,
       { filename: itemBasename ?? '', url: targetUrl },
@@ -2104,15 +2287,15 @@ export function handleDeterminingFilename(
       return;
     }
 
-    if (!isReplayableDownloadUrl(targetUrl)) {
+    if (!isBlob && !isReplayableDownloadUrl(targetUrl)) {
       const err = new Error(
-        `Intercepted download "${targetUrl}" cannot be replayed safely (scheme is not http/https/data)`,
+        `Intercepted download "${targetUrl}" cannot be replayed safely (scheme is not http/https/data/blob)`,
       );
       if (waiter) waiter.reject(err);
       return;
     }
 
-    if (!waiter && guard && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_WINDOW) return;
+    if (!waiter && guard && guard.passiveCaptureCount >= MAX_PASSIVE_CAPTURES_PER_ACTION) return;
     if (!waiter && guard) guard.passiveCaptureCount++;
     if (guard) guard.inFlightTransfers++;
 
@@ -2843,6 +3026,7 @@ export function resetDownloadGuardForTests(): void {
   pendingAgentTabCreations.length = 0;
   for (const unsub of cdpUnsubscribers) unsub();
   cdpUnsubscribers = [];
+  isAgentBusy = () => false;
   initialized = false;
   knownTabsSeeded = false;
   seedingKnownTabs = undefined;

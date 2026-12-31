@@ -19,7 +19,10 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 18_000;
 export const DEFAULT_CURSOR_IDLE_TIMEOUT_MS = 8_000;
-export const DOWNLOAD_GUARD_IDLE_MS = 30_000;
+/** How long a tab stays guarded after the agent last used it. Countdown and "preparing your file" pages take minutes. */
+export const DOWNLOAD_GUARD_IDLE_MS = 5 * 60_000;
+/** The same, counted from the last agent action, once a person starts using the tab. */
+export const DOWNLOAD_GUARD_SHARED_TAB_MS = 30_000;
 export const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB cumulative transfer cap
 export const MAX_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB per-HTTP-chunk cap
 export const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB extension read/upload slice

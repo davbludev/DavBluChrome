@@ -86,7 +86,7 @@ export async function handleManageTab(params: Params<'manage_tab'>) {
       );
       if (tab.id !== undefined) {
         await downloadGuard
-          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined })
+          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined, sameAction: true })
           .catch(() => undefined);
       }
       return { ok: true, tabId: tab.id, tab: toTabInfo(tab) };
@@ -150,7 +150,7 @@ export async function handleManageTab(params: Params<'manage_tab'>) {
       const tab = window?.tabs?.[0];
       if (tab?.id !== undefined) {
         await downloadGuard
-          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined })
+          .armTab(tab.id, { pendingUrl: params.url ? targetUrl : undefined, sameAction: true })
           .catch(() => undefined);
       }
       return {
@@ -279,7 +279,7 @@ export async function handleNavigate(params: Params<'navigate'>, _agent: AgentId
   }
 
   if (waitUntil !== 'none') await cdp.ensureAttached(tabId).catch(() => undefined);
-  await downloadGuard.armTab(tabId).catch(() => undefined);
+  await downloadGuard.armTab(tabId, { sameAction: true }).catch(() => undefined);
   const tab = await chrome.tabs.get(tabId);
   return { ok: true, tabId, url: tab.url || tab.pendingUrl, title: tab.title !== undefined ? stripTabTitleIndicator(tab.title) : undefined, waitUntil, timedOut };
 }

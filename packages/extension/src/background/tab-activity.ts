@@ -13,6 +13,9 @@ interface TabActivityEntry {
 
 const tabActivity = new Map<number, TabActivityEntry>();
 
+/** CDP input reaches page listeners slightly after the command that sent it returns. */
+const INPUT_SETTLE_MS = 1_000;
+
 const TAB_CREATING_ACTIONS = new Set(['open', 'duplicate', 'new_window']);
 
 export function commandActivityLabel(
@@ -183,6 +186,12 @@ export function markTabActivity(tabId: number, agent: AgentIdentity, actionLabel
     lastActiveAt: Date.now(),
   });
   sendLiveActivity(tabId, true);
+}
+
+/** True while a command runs in the tab, and shortly after. */
+export function isTabBusy(tabId: number): boolean {
+  const entry = tabActivity.get(tabId);
+  return !!entry && (entry.inFlight > 0 || Date.now() - entry.lastActiveAt < INPUT_SETTLE_MS);
 }
 
 export function clearTabActivity(tabId: number): void {

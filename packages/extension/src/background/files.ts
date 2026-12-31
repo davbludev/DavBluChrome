@@ -27,7 +27,7 @@ type Params<K extends keyof ExtensionCommandParamsMap> = ExtensionCommandParamsM
 const FILE_CHOOSER_TIMEOUT_MS = 10_000;
 
 export function handleUploadFile(params: Params<'upload_file'>, agent: AgentIdentity) {
-  return interact(params, async (tabId) => {
+  const upload = async (tabId: number) => {
     if (!params.paths?.length) throw new Error('upload_file requires at least one path');
     const mode = params.mode ?? 'auto';
     const result = (modeUsed: 'input' | 'chooser' | 'drop') => ({
@@ -62,7 +62,9 @@ export function handleUploadFile(params: Params<'upload_file'>, agent: AgentIden
     }
     await uploadThroughChooser(tabId, target, params.paths, agent);
     return result('chooser');
-  });
+  };
+  // Converter sites start a download by themselves once the upload is processed.
+  return interact(params, upload, { armDownloadGuard: true });
 }
 
 function fileLabel(verb: string, paths: readonly string[]): string {
@@ -302,10 +304,11 @@ function filenameMatcher(
 
 async function findCompletedMatchingDownload(
   since: number,
+  silentSince: number,
   matches: (item: { filename: string; finalUrl?: string; url: string }) => boolean,
   tabId?: number,
 ): Promise<DownloadInfo | undefined> {
-  const silent = downloadGuard.claimCompletedSilentDownload({ since, tabId, matches });
+  const silent = downloadGuard.claimCompletedSilentDownload({ since: silentSince, tabId, matches });
   if (silent) return silent;
 
   // When scoped to a specific tab, do not match unattributed browser-wide native downloads.
@@ -376,13 +379,15 @@ export async function handleDownloadFile(
 
   // 3. waitForClick / wait-only: check recent completed silent/native downloads first, then wait.
   const since = params.sinceTimestamp ?? Date.now() - 10_000;
+  // A capture belongs to the agent, so one made since its last action counts however long ago that was.
+  const silentSince = params.sinceTimestamp ?? Math.min(since, downloadGuard.lastAgentActionAt(params.tabId) ?? since);
   const matches = filenameMatcher(params.filenamePattern);
-  const existing = await findCompletedMatchingDownload(since, matches, params.tabId);
+  const existing = await findCompletedMatchingDownload(since, silentSince, matches, params.tabId);
   if (existing) return existing;
 
   const deadline = Date.now() + timeoutMs;
   if (params.tabId !== undefined) {
-    await downloadGuard.armTab(params.tabId, { deadline }).catch(() => undefined);
+    await downloadGuard.armTab(params.tabId, { deadline, sameAction: true }).catch(() => undefined);
   }
 
   const reservation = downloadGuard.registerExplicitWaiter({
@@ -413,7 +418,7 @@ export async function handleDownloadFile(
         if (waiterOutcome.info) return waiterOutcome.info;
         throw waiterOutcome.error!;
       }
-      const found = await findCompletedMatchingDownload(since, matches, params.tabId);
+      const found = await findCompletedMatchingDownload(since, silentSince, matches, params.tabId);
       if (found) {
         reservation.cancel();
         return found;
