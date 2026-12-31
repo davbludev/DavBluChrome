@@ -1,4 +1,6 @@
 import type { ConsoleEntry, ContentMessage, DialogInfo, FrameInfo, NetworkEntry } from '@davblu/chrome-shared';
+import { createPageScroller } from '../dom/page-scroller.js';
+import type { Revealed } from '../dom/page-scroller.js';
 import { pushConsoleEntry, putNetworkEntry, state } from './state.js';
 
 // ============================================================================
@@ -397,15 +399,23 @@ export async function captureScreenshot(
   timeoutMs = 20_000,
 ): Promise<string> {
   await keepRendering(tabId);
+  const plain = { format: 'jpeg', quality: 1, fromSurface: true };
+  // A capture that resizes the page must not overlap others: they restore each other's viewport.
+  // Get frames going first, and nudge only when it is really stuck.
+  const resizes = params.captureBeyondViewport === true;
+  if (resizes) await captureScreenshot(tabId, plain, 3_000).catch(() => undefined);
   const capture = send<{ data: string }>(tabId, 'Page.captureScreenshot', params, { timeoutMs });
+  const nudges = new Set<Promise<unknown>>();
   const nudge = setInterval(() => {
-    const plain = { format: 'jpeg', quality: 1, fromSurface: true };
-    rawSend(tabId, 'Page.captureScreenshot', plain).catch(() => undefined);
-  }, 200);
+    const pending = rawSend(tabId, 'Page.captureScreenshot', plain).catch(() => undefined);
+    nudges.add(pending);
+    void pending.finally(() => nudges.delete(pending));
+  }, resizes ? 2_000 : 200);
   try {
     return (await capture).data;
   } finally {
     clearInterval(nudge);
+    await Promise.race([Promise.all(nudges), sleep(1_000)]);
   }
 }
 
@@ -793,6 +803,9 @@ function sessionOfFrame(tabId: number, frames: FrameInfo[], frameId: string): { 
   return { rootId: current?.frameId ?? frameId };
 }
 
+const serializeArgument = (arg: unknown): string =>
+  typeof arg === 'function' ? `(${arg.toString()})` : (JSON.stringify(arg) ?? 'undefined');
+
 export interface ResolvedFrame {
   frameId: string;
   sessionId?: string;
@@ -839,6 +852,44 @@ export async function getFrameOffset(tabId: number, frame: ResolvedFrame): Promi
   return { x, y };
 }
 
+/**
+ * Continues a reveal that stopped at a frame boundary scripts cannot cross: brings the revealed
+ * area on screen in every remaining parent document. Returns whether it is visible in all of them.
+ */
+export async function revealInParentFrames(
+  tabId: number,
+  frame: ResolvedFrame,
+  revealed: Revealed,
+): Promise<boolean> {
+  const find = (frameId?: string) => frame.frames.find((candidate) => candidate.frameId === frameId);
+  let current = find(frame.frameId);
+  let { rect, reachable, framesClimbed } = revealed;
+  for (;;) {
+    for (; framesClimbed > 0; framesClimbed--) current = find(current?.parentFrameId);
+    if (!current?.parentFrameId) return reachable;
+    const { sessionId } = sessionOfFrame(tabId, frame.frames, current.parentFrameId);
+    const options = { sessionId };
+    const { backendNodeId } = await send(tabId, 'DOM.getFrameOwner', { frameId: current.frameId }, options);
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId }, options);
+    const { result, exceptionDetails } = await send(
+      tabId,
+      'Runtime.callFunctionOn',
+      {
+        objectId: object.objectId,
+        functionDeclaration: `function (rect) { return (${createPageScroller.toString()})().reveal(this, rect); }`,
+        arguments: [{ value: rect }],
+        returnByValue: true,
+      },
+      options,
+    );
+    if (exceptionDetails) throw new Error(formatException(exceptionDetails));
+    const parent = result.value as Revealed;
+    rect = parent.rect;
+    reachable = parent.reachable && reachable;
+    framesClimbed = parent.framesClimbed + 1;
+  }
+}
+
 export async function getMainWorldContext(tabId: number, frame: ResolvedFrame): Promise<number> {
   const deadline = Date.now() + 2_000;
   for (;;) {
@@ -849,7 +900,7 @@ export async function getMainWorldContext(tabId: number, frame: ResolvedFrame): 
   }
 }
 
-/** Runs a self-contained function inside the isolated "davblu" world of a child frame. */
+/** Runs a self-contained function (function arguments must be self-contained too) inside the isolated "davblu" world of a child frame. */
 export async function callInFrame<T = any>(
   tabId: number,
   frame: ResolvedFrame,
@@ -862,7 +913,7 @@ export async function callInFrame<T = any>(
     { frameId: frame.frameId, worldName: ISOLATED_WORLD, grantUniveralAccess: false },
     { sessionId: frame.sessionId },
   );
-  const expression = `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg) ?? 'undefined').join(',')})`;
+  const expression = `(${fn.toString()})(${args.map(serializeArgument).join(',')})`;
   const { result, dialog } = await sendUntilDialog(
     tabId,
     'Runtime.evaluate',
@@ -968,6 +1019,27 @@ export async function sendToContent<T = any>(tabId: number, msg: ContentMessage)
 /** Delivers to an already running content script only, never injecting. For HUD broadcasts. */
 export function notifyContent(tabId: number, msg: ContentMessage): void {
   chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).catch(() => undefined);
+}
+
+const SCROLL_HOLD_TIMEOUT_MS = 1_000;
+
+/**
+ * Runs work during which the page may shift although the user cannot scroll it: the browser follows
+ * the caret and scripts call scrollIntoView(). Afterwards the page returns to where it was.
+ */
+export async function withScrollHeld<T>(tabId: number, work: () => Promise<T>): Promise<T> {
+  const id = crypto.randomUUID();
+  // Best effort: a page without a content script must not delay the command.
+  const tell = (type: 'SCROLL_HOLD' | 'SCROLL_RELEASE') =>
+    withTimeout(sendToContent(tabId, { type, id }), SCROLL_HOLD_TIMEOUT_MS, 'timed out').catch(() => undefined);
+  await tell('SCROLL_HOLD');
+  try {
+    return await work();
+  } finally {
+    // Behind a dialog the page cannot answer; it handles the message once the dialog closes.
+    if (state.dialogs.has(tabId)) notifyContent(tabId, { type: 'SCROLL_RELEASE', id });
+    else await tell('SCROLL_RELEASE');
+  }
 }
 
 /** Sends a DOM_* request that must succeed; turns every failure into a readable error. */

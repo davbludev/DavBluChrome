@@ -450,6 +450,9 @@ export type ContentMessage =
       type: 'CURSOR_SET_VISIBILITY_TEMP';
       hidden: boolean;
     }
+  | { type: 'SCROLL_HOLD'; id: string }
+  | { type: 'SCROLL_RELEASE'; id: string }
+  | { type: 'CAPTURE_SHIELD'; active: boolean }
   | {
       type: 'SHOW_ANNOTATIONS';
       items: Array<{ ref: string; rect: Rect }>;
@@ -517,5 +520,5 @@ export type ContentMessage =
       selector?: string;
       deltaX?: number;
       deltaY?: number;
-      to?: 'top' | 'bottom' | 'into_view';
+      to?: 'top' | 'bottom';
     };

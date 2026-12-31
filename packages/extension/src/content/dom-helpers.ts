@@ -1,5 +1,6 @@
 import { MAX_DROP_FILE_BYTES, stripTabTitleIndicator } from '@davblu/chrome-shared';
 import type { ContentMessage, Rect, SnapshotNode } from '@davblu/chrome-shared';
+import { createPageScroller } from '../dom/page-scroller.js';
 import { OVERLAY_ID } from './cursor.js';
 
 type Options<T extends ContentMessage['type']> = Omit<Extract<ContentMessage, { type: T }>, 'type'>;
@@ -19,6 +20,7 @@ const inputRoles: Record<string, string> = {
   file: 'file_input', button: 'button', image: 'button', submit: 'button', reset: 'button',
   range: 'slider', checkbox: 'checkbox', radio: 'radio', number: 'spinbutton', search: 'searchbox',
 };
+const pageScroller = createPageScroller();
 const refs = new Map<string, Element>();
 let reverse = new WeakMap<Element, string>();
 
@@ -354,19 +356,15 @@ function selectorPath(el: Element) {
   }
 }
 
-function center(el: Element) {
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-}
-
 export function resolveTarget(opts: Target) {
   try {
     const el = requireTarget(opts);
-    if (opts.scrollIntoView !== false) center(el);
+    const reachable = opts.scrollIntoView === false ? undefined : pageScroller.reveal(el).reachable;
     const rect = rectOf(el);
     const type = inputType(el);
     const path = selectorPath(el);
     return {
-      found: true, rect, centerX: rect.x + rect.width / 2, centerY: rect.y + rect.height / 2,
+      found: true, reachable, rect, centerX: rect.x + rect.width / 2, centerY: rect.y + rect.height / 2,
       tagName: el.localName, inputType: type, isFileInput: type === 'file', isPassword: type === 'password',
       label: short(labelOf(el)), disabled: disabled(el), uniqueSelector: path[path.length - 1], selectorPath: path,
     };
@@ -605,16 +603,6 @@ export function checkWait(opts: Options<'DOM_CHECK_WAIT'>) {
 }
 
 export function scrollContainer(opts: Options<'DOM_SCROLL_CONTAINER'>) {
-  const el = opts.ref || opts.selector ? requireTarget(opts) : null;
-  const target = el || window;
-  if (opts.to === 'into_view') {
-    if (!el) throw new Error('A target is required for into_view');
-    center(el);
-  } else if (opts.to === 'top' || opts.to === 'bottom') {
-    const scroller = el || document.scrollingElement || document.documentElement;
-    target.scrollTo({ top: opts.to === 'top' ? 0 : scroller.scrollHeight, behavior: 'instant' });
-  } else {
-    target.scrollBy({ left: opts.deltaX ?? 0, top: opts.deltaY ?? 0, behavior: 'instant' });
-  }
-  return { ok: true, scrollX: el?.scrollLeft ?? window.scrollX, scrollY: el?.scrollTop ?? window.scrollY };
+  const el = opts.ref || opts.selector ? requireTarget(opts) : undefined;
+  return { ok: true, ...pageScroller.scroll(el, opts) };
 }

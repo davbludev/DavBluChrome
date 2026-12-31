@@ -156,6 +156,7 @@ async function dispatch(
   if (trackActivity && activityTabId !== undefined) {
     beginTabActivity(activityTabId, agent, activityLabel);
     downloadGuard.noteAgentActivity(activityTabId);
+    browser.emulationLifetime.noteAgentActivity(activityTabId);
   }
   try {
     const result = await handler(params, agent);
@@ -172,6 +173,7 @@ async function dispatch(
     if (trackActivity && activityTabId !== undefined) {
       endTabActivity(activityTabId);
       downloadGuard.noteAgentActivity(activityTabId);
+      browser.emulationLifetime.noteAgentActivity(activityTabId);
     }
   }
 }
@@ -301,6 +303,7 @@ async function handleUiMessage(message: UiMessage): Promise<unknown> {
 // ============================================================================
 
 cdp.initCdpListeners(clearTabActivity);
+cdp.onSessionForgotten((tabId) => browser.emulationLifetime.stop(tabId));
 downloadGuard.initDownloadGuard(isTabBusy);
 files.initDownloadListeners();
 

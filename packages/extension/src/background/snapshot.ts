@@ -122,6 +122,12 @@ export async function handleScreenshot(
       area = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height };
     }
 
+    const exceedsViewport =
+      area.x < viewport.pageX ||
+      area.y < viewport.pageY ||
+      area.x + area.width > viewport.pageX + viewport.clientWidth ||
+      area.y + area.height > viewport.pageY + viewport.clientHeight;
+
     let scale = params.maxWidth ? Math.min(1, params.maxWidth / (area.width * pixelRatio)) : 1;
     if (params.fullPage) {
       scale = Math.min(scale, MAX_CAPTURE_PIXELS / (Math.max(area.width, area.height) * pixelRatio));
@@ -136,12 +142,16 @@ export async function handleScreenshot(
       height: area.height * zoom,
       scale,
     };
+    if (exceedsViewport) await cdp.sendToContent(tabId, { type: 'CAPTURE_SHIELD', active: true });
     const data = await cdp.captureScreenshot(tabId, {
       format,
       ...(format === 'png' ? {} : { quality: Math.min(100, Math.max(1, Math.round(params.quality ?? 80))) }),
       ...(needsClip ? { clip } : {}),
-      captureBeyondViewport: !!params.fullPage || !!element,
+      // Resizes the page while capturing, which some apps answer by rebuilding their layout.
+      captureBeyondViewport: exceedsViewport,
       fromSurface: true,
+    }).finally(() => {
+      if (exceedsViewport) cdp.notifyContent(tabId, { type: 'CAPTURE_SHIELD', active: false });
     });
     const size = await imageSize(data, MIME_TYPES[format]);
     return { tabId, format, mimeType: MIME_TYPES[format], dataBase64: data, ...size, annotatedCount };

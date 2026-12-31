@@ -23,6 +23,8 @@ export const DEFAULT_CURSOR_IDLE_TIMEOUT_MS = 8_000;
 export const DOWNLOAD_GUARD_IDLE_MS = 5 * 60_000;
 /** The same, counted from the last agent action, once a person starts using the tab. */
 export const DOWNLOAD_GUARD_SHARED_TAB_MS = 30_000;
+/** Emulated viewport, network etc. are reset this long after the agent last used the tab. */
+export const EMULATION_IDLE_MS = 5 * 60_000;
 export const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB cumulative transfer cap
 export const MAX_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB per-HTTP-chunk cap
 export const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB extension read/upload slice

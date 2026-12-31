@@ -1,7 +1,10 @@
 import type { ContentMessage } from '@davblu/chrome-shared';
 import { VirtualCursorController } from './cursor.js';
 import * as dom from './dom-helpers.js';
+import { PageGuard } from './page-guard.js';
+import { installResizeHook } from './resize-hook.js';
 
+const pageGuard = new PageGuard();
 const scope = window as Window & { __davbluChromeContentLoaded?: boolean };
 
 async function route(msg: ContentMessage, cursor?: VirtualCursorController) {
@@ -31,6 +34,15 @@ async function route(msg: ContentMessage, cursor?: VirtualCursorController) {
     case 'CURSOR_SET_VISIBILITY_TEMP':
       cursor?.setTempHidden(msg.hidden);
       break;
+    case 'SCROLL_HOLD':
+      pageGuard.holdScroll(msg.id);
+      break;
+    case 'SCROLL_RELEASE':
+      pageGuard.releaseScroll(msg.id);
+      break;
+    case 'CAPTURE_SHIELD':
+      pageGuard.shieldCapture(msg.active);
+      break;
     case 'SHOW_ANNOTATIONS':
       cursor?.showAnnotations(msg.items);
       break;
@@ -55,6 +67,7 @@ async function route(msg: ContentMessage, cursor?: VirtualCursorController) {
 }
 
 if (!scope.__davbluChromeContentLoaded) {
+  installResizeHook(); // For tabs that were open before the extension was.
   const cursor = window === window.top ? new VirtualCursorController() : undefined;
   chrome.runtime.onMessage.addListener((msg: ContentMessage, _sender, respond) => {
     if (window !== window.top && !msg.type?.startsWith('DOM_')) return false;

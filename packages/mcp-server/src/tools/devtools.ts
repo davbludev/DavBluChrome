@@ -10,7 +10,7 @@ export function registerDevtoolsTools(server: McpServer, dispatcher: BrowserDisp
     name: 'evaluate_js',
     title: 'Evaluate JavaScript',
     description:
-      'Run a JavaScript expression in the page and return its JSON-serializable value. Use an IIFE for multiple statements. Prefer snapshot and the interaction tools for normal browsing.',
+      'Run a JavaScript expression in the page and return its JSON-serializable value. Use an IIFE for multiple statements. Prefer snapshot and the interaction tools for normal browsing. Do not call scrollIntoView, scrollTo or focus() here: shifts of a page that the user cannot scroll are undone; use the scroll tool.',
     input: {
       ...tabShape,
       expression: z.string().min(1),
@@ -104,7 +104,7 @@ export function registerDevtoolsTools(server: McpServer, dispatcher: BrowserDisp
     name: 'emulate',
     title: 'Emulate device and network',
     description:
-      'Emulate viewport, mobile/touch, user agent, color scheme, timezone, geolocation, offline mode or network throttling on one tab. Stays active until action=reset.',
+      'Emulate viewport, mobile/touch, user agent, color scheme, timezone, geolocation, offline mode or network throttling on one tab. Stays active until action=reset, also for the user, so reset when done. Resets itself after 5 minutes without any tool call on the tab.',
     input: {
       ...tabShape,
       action: z.enum(['apply', 'reset']).optional().describe('Default apply.'),

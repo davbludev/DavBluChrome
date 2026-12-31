@@ -13,6 +13,7 @@ const buildId = randomUUID();
 
 const entries = [
   { in: 'src/background/index.ts', out: 'background.js', format: 'esm' },
+  { in: 'src/content/early.ts', out: 'early.js', format: 'iife' },
   { in: 'src/content/index.ts', out: 'content.js', format: 'iife' },
   { in: 'src/offscreen/offscreen.ts', out: 'offscreen.js', format: 'iife' },
   { in: 'src/popup/popup.ts', out: 'popup.js', format: 'iife' },

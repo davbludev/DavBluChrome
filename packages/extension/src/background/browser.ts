@@ -3,6 +3,7 @@ import type {
   AgentIdentity,
   ConsoleEntry,
   CookieInfo,
+  DialogInfo,
   ExtensionCommandParamsMap,
   NetworkEntry,
   TabInfo,
@@ -12,7 +13,9 @@ import { assertNotPaused, resolveTab, resolveTabId } from './actions.js';
 import * as cdp from './cdp.js';
 import { errorMessage, sleep } from './cdp.js';
 import * as downloadGuard from './download-guard.js';
+import { EmulationLifetime } from './emulation-lifetime.js';
 import { state } from './state.js';
+import { isTabBusy } from './tab-activity.js';
 
 type Params<K extends keyof ExtensionCommandParamsMap> = ExtensionCommandParamsMap[K];
 
@@ -349,22 +352,30 @@ export async function handleEvaluateJs(params: Params<'evaluate_js'>) {
       { sessionId: frame?.sessionId, timeoutMs: 120_000 },
     );
 
-  // Each retry follows a syntax error raised before any code ran, so nothing is executed twice.
-  let expression = params.expression;
+  return cdp.withScrollHeld(tabId, () => evaluateWithRetries(params.expression, awaitPromise, evaluate));
+}
+
+/** Each retry follows a syntax error raised before any code ran, so nothing is executed twice. */
+async function evaluateWithRetries(
+  source: string,
+  awaitPromise: boolean,
+  evaluate: (source: string, repl?: boolean) => Promise<{ result?: any; dialog?: DialogInfo }>,
+) {
+  let expression = source;
   let replMode = false;
   let { result: response, dialog } = await evaluate(expression);
   for (let retry = 0; retry < 3 && !dialog; retry++) {
     const failure = String(response?.exceptionDetails?.exception?.description ?? '');
     if (/^SyntaxError: Illegal return statement/.test(failure)) {
       // A function body rather than an expression.
-      expression = `(async () => {\n${params.expression}\n})()`;
+      expression = `(async () => {\n${source}\n})()`;
       replMode = false;
     } else if (/^SyntaxError: await is only valid/.test(failure) && awaitPromise && !replMode) {
       // Allows top-level await. Not the default, because it returns promises unresolved.
       replMode = true;
     } else if (/^SyntaxError: Identifier '.*' has already been declared/.test(failure)) {
       // A const or let left over from an earlier call: give this one its own scope.
-      expression = `{\n${params.expression}\n}`;
+      expression = `{\n${source}\n}`;
     } else {
       break;
     }
@@ -514,13 +525,11 @@ export async function handleWebStorage(params: Params<'web_storage'>) {
 // Emulation
 // ============================================================================
 
-export async function handleEmulate(params: Params<'emulate'>) {
-  assertNotPaused();
-  const tabId = await resolveTabId(params.tabId);
-  await cdp.ensureAttached(tabId);
-
-  // Browsers refuse some overrides to extensions (Chromium 159 does so for the timezone), so each
-  // setting stands alone: one refusal must not leave the others unapplied, or not reset.
+/**
+ * Browsers refuse some overrides to extensions (Chromium 159 does so for the timezone), so each
+ * setting stands alone: one refusal must not leave the others unapplied, or not reset.
+ */
+function overrideCollector(tabId: number) {
   const applied: string[] = [];
   const failed: Record<string, string> = {};
   const apply = async (setting: string, method: string, args: Record<string, unknown> = {}) => {
@@ -531,27 +540,43 @@ export async function handleEmulate(params: Params<'emulate'>) {
       failed[setting] = errorMessage(error);
     }
   };
+  return { applied, failed, apply };
+}
+
+async function resetEmulation(tabId: number): Promise<void> {
+  const { failed, apply } = overrideCollector(tabId);
+  await apply('viewport', 'Emulation.clearDeviceMetricsOverride');
+  await apply('touch', 'Emulation.setTouchEmulationEnabled', { enabled: false });
+  await apply('userAgent', 'Emulation.setUserAgentOverride', { userAgent: '' });
+  await apply('colorScheme', 'Emulation.setEmulatedMedia', { media: '', features: [] });
+  await apply('timezone', 'Emulation.setTimezoneOverride', { timezoneId: '' });
+  await apply('geolocation', 'Emulation.clearGeolocationOverride');
+  await apply('network', 'Network.emulateNetworkConditions', {
+    offline: false,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  });
+  // An override this browser never accepts cannot be active either.
+  if (/trusted clients/i.test(failed.timezone ?? '')) delete failed.timezone;
+  const problems = Object.entries(failed).map(([setting, reason]) => `${setting}: ${reason}`);
+  if (problems.length) throw new Error(`Some settings could not be reset: ${problems.join('; ')}`);
+}
+
+export const emulationLifetime = new EmulationLifetime(resetEmulation, isTabBusy);
+
+export async function handleEmulate(params: Params<'emulate'>) {
+  assertNotPaused();
+  const tabId = await resolveTabId(params.tabId);
+  await cdp.ensureAttached(tabId);
 
   if (params.action === 'reset') {
-    await apply('viewport', 'Emulation.clearDeviceMetricsOverride');
-    await apply('touch', 'Emulation.setTouchEmulationEnabled', { enabled: false });
-    await apply('userAgent', 'Emulation.setUserAgentOverride', { userAgent: '' });
-    await apply('colorScheme', 'Emulation.setEmulatedMedia', { media: '', features: [] });
-    await apply('timezone', 'Emulation.setTimezoneOverride', { timezoneId: '' });
-    await apply('geolocation', 'Emulation.clearGeolocationOverride');
-    await apply('network', 'Network.emulateNetworkConditions', {
-      offline: false,
-      latency: 0,
-      downloadThroughput: -1,
-      uploadThroughput: -1,
-    });
-    // An override this browser never accepts cannot be active either.
-    if (/trusted clients/i.test(failed.timezone ?? '')) delete failed.timezone;
-    const problems = Object.entries(failed).map(([setting, reason]) => `${setting}: ${reason}`);
-    if (problems.length) throw new Error(`Some settings could not be reset: ${problems.join('; ')}`);
+    emulationLifetime.stop(tabId);
+    await resetEmulation(tabId);
     return { ok: true, tabId, reset: true };
   }
 
+  const { applied, failed, apply } = overrideCollector(tabId);
   const { width, height, deviceScaleFactor, mobile, touch, latitude, longitude } = params;
   if ((latitude === undefined) !== (longitude === undefined)) {
     throw new Error('Geolocation requires both latitude and longitude');
@@ -596,6 +621,7 @@ export async function handleEmulate(params: Params<'emulate'>) {
     });
   }
 
+  if (applied.length) emulationLifetime.start(tabId);
   const reasons = Object.values(failed);
   if (!applied.length) {
     throw new Error(reasons.length ? reasons.join('; ') : 'emulate requires at least one setting, or action "reset"');

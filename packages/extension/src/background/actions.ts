@@ -6,6 +6,8 @@ import type {
   ExtensionCommandParamsMap,
   Rect,
 } from '@davblu/chrome-shared';
+import { createPageScroller } from '../dom/page-scroller.js';
+import type { PageScroller, Revealed, ScrollChange, ScrollPosition } from '../dom/page-scroller.js';
 import * as cdp from './cdp.js';
 import { errorMessage, sleep } from './cdp.js';
 import * as downloadGuard from './download-guard.js';
@@ -107,6 +109,8 @@ interface ElementGeometry {
   label?: string;
   /** CSS selector per DOM root, from the document down through shadow roots and same-origin iframes. */
   selectorPath?: string[];
+  /** Set after scrolling into view: false when the center is still clipped or not rendered. */
+  reachable?: boolean;
 }
 
 export interface ResolvedTarget extends Partial<ElementGeometry> {
@@ -122,6 +126,15 @@ export function hasElementTarget(target: ElementTarget): boolean {
 
 export function hasTarget(target: ElementTarget): boolean {
   return (target.x !== undefined && target.y !== undefined) || hasElementTarget(target);
+}
+
+/** A mouse event at a clipped point would hit whatever else is there. */
+function assertReachable(target: ResolvedTarget): void {
+  if (target.reachable !== false) return;
+  throw new Error(
+    'The target is hidden or clipped, and scrolling cannot bring it on screen. Nothing was clicked. ' +
+      'Reveal it with the controls of the page (open its menu, tab or panel), then take a new snapshot.',
+  );
 }
 
 export async function resolveTarget(
@@ -148,9 +161,12 @@ export async function resolveTarget(
   }
 
   const locate = (scroll: boolean) =>
-    callFrameDom<ElementGeometry>(tabId, frame, 'resolve', { ref, selector, text, scrollIntoView: scroll });
+    callFrameDom<ElementGeometry & { revealed?: Revealed }>(tabId, frame, 'resolve', { ref, selector, text, scrollIntoView: scroll });
   let found = await locate(scrollIntoView);
+  let reachable: boolean | undefined;
   if (scrollIntoView) {
+    if (!found.revealed) throw new Error('Frame did not report where the target is');
+    reachable = await cdp.revealInParentFrames(tabId, frame, found.revealed);
     // Scrolling an out-of-process iframe into view is asynchronous: measure again once settled.
     await cdp.settleHitTesting(tabId);
     found = await locate(false);
@@ -158,6 +174,7 @@ export async function resolveTarget(
   const offset = await cdp.getFrameOffset(tabId, frame);
   return {
     ...found,
+    reachable,
     frame,
     x: found.centerX + offset.x,
     y: found.centerY + offset.y,
@@ -283,6 +300,7 @@ export async function clickAt(
   agent: AgentIdentity,
   options: { button?: MouseButton; clickCount?: number; modifiers?: Modifier[]; label?: string } = {},
 ): Promise<DialogInfo | undefined> {
+  assertReachable(at);
   const button = options.button ?? 'left';
   const clickCount = Math.min(3, Math.max(1, Math.round(options.clickCount ?? 1)));
   const label = options.label ?? (clickCount > 1 ? `Clicking x${clickCount}` : 'Clicking');
@@ -351,6 +369,7 @@ export function handleClick(params: Params<'click'>, agent: AgentIdentity) {
 export function handleHover(params: Params<'hover'>, agent: AgentIdentity) {
   return interact(params, async (tabId) => {
     const target = await resolveTarget(tabId, params);
+    assertReachable(target);
     await moveCursor(tabId, target, agent, 'Hovering');
     return { ok: true, tabId, x: target.x, y: target.y, element: describeElement(target) };
   });
@@ -543,8 +562,12 @@ function showTyping(tabId: number, text: string, masked: boolean, agent: AgentId
   });
 }
 
-/** Types into whatever is focused. */
-async function typeFocused(
+/** Types into whatever is focused, without letting the caret drag a locked page along. */
+function typeFocused(...args: Parameters<typeof typeText>): ReturnType<typeof typeText> {
+  return cdp.withScrollHeld(args[0], () => typeText(...args));
+}
+
+async function typeText(
   tabId: number,
   params: { text: string; clear?: boolean; submit?: boolean; delayMs?: number },
   agent: AgentIdentity,
@@ -627,11 +650,16 @@ export function handlePressKey(params: Params<'press_key'>, agent: AgentIdentity
       const repeat = Math.min(200, Math.max(1, Math.round(params.repeat ?? 1)));
       let dialog: DialogInfo | undefined;
       let pressed = 0;
-      while (pressed < repeat && !dialog) {
-        assertNotPaused();
-        dialog = await pressKey(tabId, combo.key, modifiers);
-        pressed++;
-      }
+      const pressAll = async () => {
+        while (pressed < repeat && !dialog) {
+          assertNotPaused();
+          dialog = await pressKey(tabId, combo.key, modifiers);
+          pressed++;
+        }
+      };
+      // Pages with full-screen slides move a locked container on these keys on purpose.
+      const navigates = /^(Arrow|Page|Home$|End$|Space$)/.test(combo.key === ' ' ? 'Space' : normalizeKeyName(combo.key));
+      await (navigates ? pressAll() : cdp.withScrollHeld(tabId, pressAll));
       return { ok: true, tabId, key: label, pressed, note: browserShortcutNote(combo.key, modifiers), dialog };
     },
     { armDownloadGuard: true },
@@ -641,11 +669,6 @@ export function handlePressKey(params: Params<'press_key'>, agent: AgentIdentity
 // ============================================================================
 // Scroll
 // ============================================================================
-
-interface ScrollPosition {
-  scrollX: number;
-  scrollY: number;
-}
 
 export function handleScroll(params: Params<'scroll'>, agent: AgentIdentity) {
   return interact(params, async (tabId) => {
@@ -659,6 +682,7 @@ export function handleScroll(params: Params<'scroll'>, agent: AgentIdentity) {
     if (to === 'into_view') {
       // Resolving a target scrolls it into view, and unlike DOM_SCROLL_CONTAINER supports text.
       const target = await resolveTarget(tabId, params);
+      assertReachable(target);
       await moveCursor(tabId, target, agent, 'Scrolling into view');
       return { ok: true, tabId, method: 'dom', to, x: target.x, y: target.y };
     }
@@ -676,7 +700,7 @@ export function handleScroll(params: Params<'scroll'>, agent: AgentIdentity) {
     showCursor(tabId, { type: 'CURSOR_SCROLL', x: at.x, y: at.y, deltaX, deltaY: shownDelta, agent });
 
     const frame = await cdp.resolveChildFrame(tabId, params.frameId);
-    const scrollContainer = (change: { deltaX?: number; deltaY?: number; to?: 'top' | 'bottom' }) =>
+    const scrollContainer = (change: ScrollChange) =>
       frame
         ? callFrameDom<ScrollPosition>(tabId, frame, 'scroll', { ref, selector, text: params.text, ...change })
         : cdp.requestContent<ScrollPosition>(tabId, { type: 'DOM_SCROLL_CONTAINER', ref, selector, ...change });
@@ -706,6 +730,8 @@ export function handleDragAndDrop(params: Params<'drag_and_drop'>, agent: AgentI
   return interact(params, async (tabId) => {
     let source = await resolveTarget(tabId, params.source);
     const target = await resolveTarget(tabId, params.target);
+    assertReachable(source);
+    assertReachable(target);
     // Bringing the target into view may have moved the source.
     if (hasElementTarget(params.source)) source = await resolveTarget(tabId, params.source, false);
 
@@ -1020,14 +1046,14 @@ export function callFrameDom<T = any>(
   operation: FrameDomOperation,
   args: Record<string, unknown> = {},
 ): Promise<T> {
-  return cdp.callInFrame<T>(tabId, frame, frameDom, operation, args);
+  return cdp.callInFrame<T>(tabId, frame, frameDom, createPageScroller, operation, args);
 }
 
 /**
  * Serialized with toString() and evaluated in the frame's isolated world, so it must not reference
  * anything outside its own body. Refs live in that world until the frame navigates.
  */
-function frameDom(operation: string, args: any): any {
+function frameDom(createScroller: () => PageScroller, operation: string, args: any): any {
   const scope = globalThis as any;
   const refs: Map<string, Element> = (scope.__davbluRefs ??= new Map<string, Element>());
   const squash = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
@@ -1138,12 +1164,11 @@ function frameDom(operation: string, args: any): any {
 
   const resolve = () => {
     const element = find();
-    if (args.scrollIntoView !== false) {
-      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    }
+    const revealed = args.scrollIntoView === false ? undefined : createScroller().reveal(element);
     const rect = rectOf(element);
     const type = typeOf(element);
     return {
+      revealed,
       rect,
       centerX: rect.x + rect.width / 2,
       centerY: rect.y + rect.height / 2,
@@ -1287,16 +1312,8 @@ function frameDom(operation: string, args: any): any {
     return { isPassword: !!active && typeOf(active) === 'password' };
   };
 
-  const scroll = () => {
-    const scroller =
-      args.ref || args.selector || args.text ? find() : (document.scrollingElement ?? document.documentElement);
-    if (args.to) {
-      scroller.scrollTo({ top: args.to === 'top' ? 0 : scroller.scrollHeight, behavior: 'instant' });
-    } else {
-      scroller.scrollBy({ left: args.deltaX ?? 0, top: args.deltaY ?? 0, behavior: 'instant' });
-    }
-    return { scrollX: scroller.scrollLeft, scrollY: scroller.scrollTop };
-  };
+  const scroll = () =>
+    createScroller().scroll(args.ref || args.selector || args.text ? find() : undefined, args);
 
   const operations: Record<string, () => unknown> = { resolve, snapshot, content, form, isPassword, scroll };
   try {

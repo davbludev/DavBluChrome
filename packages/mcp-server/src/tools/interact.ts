@@ -80,7 +80,7 @@ export function registerInteractTools(server: McpServer, dispatcher: BrowserDisp
     name: 'scroll',
     title: 'Scroll',
     description:
-      'Scroll the page, or a scrollable element given by ref/selector. Use deltaX/deltaY in pixels (positive = right/down), or to=top|bottom|into_view.',
+      'Scroll the page, or a scrollable element given by ref/selector. Use deltaX/deltaY in pixels (positive = right/down), or to=top|bottom|into_view. Only scrolls what the user could scroll. Click, type and form tools bring their target into view themselves.',
     input: {
       ...tabShape,
       ref: refField,
